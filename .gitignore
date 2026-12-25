@@ -1,0 +1,17 @@
+# Runtime state cache (machine/window specific)
+state.ini
+
+# Build intermediates
+bin/
+obj/
+.vs/
+*.pdb
+*.user
+*.suo
+
+# Test capture outputs & logs
+tests/captures/
+*.log
+
+# Compiled binary (build via scripts/build.ps1)
+AntigravitySidebar.exe

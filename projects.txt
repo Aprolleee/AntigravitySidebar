@@ -1,0 +1,9 @@
+# Antigravity 侧栏顶部自定义项目/对话标签清单（当 config.ini 中 ProjectSource=Manual 时生效）
+# 默认 ProjectSource=Auto 会自动实时同步 Antigravity 靠前的 5 个项目，无需手动维护本文件。
+# 格式：
+#   显示短名=完整对话或项目关键词        （默认走 Ctrl+K 搜对话秒切）
+#   显示短名=p:完整项目名                （加 p: 前缀走 Ctrl+Shift+K 搜项目秒切）
+# 如果不需要缩写，直接写一行名字也可以。
+示例项目A=示例项目A
+示例项目B=示例项目B
+示例工作区=p:MyWorkspace
