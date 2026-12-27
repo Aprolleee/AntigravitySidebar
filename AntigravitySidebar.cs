@@ -20,7 +20,41 @@ namespace AntigravitySidebar
     {
         public string Label;
         public string Query;
-        public bool IsProjectSearch; // true => Ctrl+Shift+K, false => Ctrl+K
+        public string ConversationId;
+        public string ProjectId;
+        public string ProjectName;
+        public string ActiveConvTitle;
+        public bool IsProjectSearch; // true => project-scoped target (p: prefix), false => conversation/auto target
+        public bool IsProjectGroup;  // true => represents a project workspace group rather than a single pinned chat
+        public bool IsRunning;
+
+        public string BuildHoverTip()
+        {
+            string lb = Label ?? string.Empty;
+            string ct = ActiveConvTitle ?? string.Empty;
+            string pn = ProjectName ?? string.Empty;
+            if (ct.Length > 0 && !ct.Equals(lb, StringComparison.OrdinalIgnoreCase))
+            {
+                if (pn.Length > 0 &&
+                    !pn.Equals(lb, StringComparison.OrdinalIgnoreCase) &&
+                    !pn.Equals(ct, StringComparison.OrdinalIgnoreCase))
+                {
+                    return lb + " (" + pn + " · " + ct + ")";
+                }
+                return lb + " · " + ct;
+            }
+            return lb;
+        }
+    }
+
+    internal sealed class ActiveRouteInfo
+    {
+        public IntPtr Hwnd;
+        public string ConversationId;
+        public string ProjectId;
+        public string ConversationTitle;
+        public string ProjectName;
+        public string WindowTitle;
     }
 
     internal static class Program
@@ -191,7 +225,7 @@ namespace AntigravitySidebar
             public int BorderL, BorderT, BorderR, BorderB;
         }
 
-        private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+        internal delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
         internal delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
         internal delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
 
@@ -221,6 +255,7 @@ namespace AntigravitySidebar
         [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] internal static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
         [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+        [DllImport("user32.dll")] internal static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
         [DllImport("user32.dll")] internal static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] internal static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowTextLength(IntPtr hWnd);
@@ -395,6 +430,9 @@ namespace AntigravitySidebar
         internal static readonly string AntigravitySummariesProtoFile = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
             @".gemini\antigravity\agyhub_summaries_proto.pb");
+        internal static readonly string AntigravityProjectsConfigDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            @".gemini\config\projects");
 
         internal static void InitDpiAwareness()
         {
@@ -709,10 +747,136 @@ namespace AntigravitySidebar
 
         private sealed class AutoConvSummary
         {
+            public string ConversationId;
             public string Title;
+            public string ProjectId;
+            public string ProjectName;
+            public string WorkspaceFolderName;
+            public bool HasProject;
             public bool IsRunning;
+            public bool IsArchived;
             public long LastModifiedSec;
             public long LastModifiedNano;
+        }
+
+        private static readonly object ProjectMetaCacheLock = new object();
+        private static Dictionary<string, string> CachedProjectNamesById = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        private static DateTime CachedProjectsDirWriteUtc = DateTime.MinValue;
+        private static int CachedProjectsFileCount = -1;
+
+        private static Dictionary<string, string> GetProjectNamesById()
+        {
+            lock (ProjectMetaCacheLock)
+            {
+                try
+                {
+                    if (!Directory.Exists(AntigravityProjectsConfigDir))
+                        return CachedProjectNamesById;
+
+                    DateTime dirWrite = Directory.GetLastWriteTimeUtc(AntigravityProjectsConfigDir);
+                    string[] files = Directory.GetFiles(AntigravityProjectsConfigDir, "*.json");
+                    if (CachedProjectsFileCount == files.Length && dirWrite == CachedProjectsDirWriteUtc && CachedProjectNamesById.Count > 0)
+                        return CachedProjectNamesById;
+
+                    var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < files.Length; i++)
+                    {
+                        try
+                        {
+                            string path = files[i];
+                            string fallbackId = Path.GetFileNameWithoutExtension(path);
+                            byte[] raw = ReadFileBytesShared(path);
+                            if (raw == null || raw.Length == 0) continue;
+                            string json = Encoding.UTF8.GetString(raw);
+                            string id = ExtractJsonStringField(json, "id");
+                            string name = ExtractJsonStringField(json, "name");
+                            if (string.IsNullOrEmpty(id)) id = fallbackId;
+                            if (!string.IsNullOrEmpty(id) && !string.IsNullOrEmpty(name))
+                                map[id.Trim()] = name.Trim();
+                        }
+                        catch { }
+                    }
+
+                    CachedProjectNamesById = map;
+                    CachedProjectsDirWriteUtc = dirWrite;
+                    CachedProjectsFileCount = files.Length;
+                }
+                catch { }
+                return CachedProjectNamesById;
+            }
+        }
+
+        private static string ExtractJsonStringField(string json, string fieldName)
+        {
+            if (string.IsNullOrEmpty(json) || string.IsNullOrEmpty(fieldName)) return string.Empty;
+            string token = "\"" + fieldName + "\"";
+            int idx = 0;
+            while (idx < json.Length)
+            {
+                int hit = json.IndexOf(token, idx, StringComparison.OrdinalIgnoreCase);
+                if (hit < 0) return string.Empty;
+                int p = hit + token.Length;
+                while (p < json.Length && char.IsWhiteSpace(json[p])) p++;
+                if (p < json.Length && json[p] == ':')
+                {
+                    p++;
+                    while (p < json.Length && char.IsWhiteSpace(json[p])) p++;
+                    if (p < json.Length && json[p] == '"')
+                    {
+                        p++;
+                        var sb = new StringBuilder(64);
+                        while (p < json.Length)
+                        {
+                            char c = json[p++];
+                            if (c == '"') return sb.ToString();
+                            if (c == '\\' && p < json.Length)
+                            {
+                                char esc = json[p++];
+                                if (esc == '"' || esc == '\\' || esc == '/') sb.Append(esc);
+                                else if (esc == 'n') sb.Append('\n');
+                                else if (esc == 'r') sb.Append('\r');
+                                else if (esc == 't') sb.Append('\t');
+                                else if (esc == 'u' && p + 4 <= json.Length)
+                                {
+                                    int hex;
+                                    if (int.TryParse(json.Substring(p, 4), System.Globalization.NumberStyles.HexNumber, null, out hex))
+                                    {
+                                        sb.Append((char)hex);
+                                        p += 4;
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                sb.Append(c);
+                            }
+                        }
+                    }
+                }
+                idx = hit + token.Length;
+            }
+            return string.Empty;
+        }
+
+        private static string ExtractFolderNameFromUri(string rawUri)
+        {
+            if (string.IsNullOrEmpty(rawUri)) return string.Empty;
+            try
+            {
+                string decoded = Uri.UnescapeDataString(rawUri).Trim();
+                int q = decoded.IndexOfAny(new[] { '?', '#' });
+                if (q >= 0) decoded = decoded.Substring(0, q);
+                decoded = decoded.TrimEnd('/', '\\');
+                int slash = decoded.LastIndexOfAny(new[] { '/', '\\' });
+                if (slash >= 0 && slash + 1 < decoded.Length)
+                {
+                    string seg = decoded.Substring(slash + 1).Trim();
+                    if (seg.Length > 0 && !seg.EndsWith(":", StringComparison.Ordinal))
+                        return seg;
+                }
+            }
+            catch { }
+            return string.Empty;
         }
 
         internal static bool GetAutoProjectsFileStamp(out DateTime lastWriteUtc, out long length)
@@ -735,13 +899,16 @@ namespace AntigravitySidebar
 
         internal static List<ProjectEntry> LoadEffectiveProjects()
         {
+            List<AutoConvSummary> summaries = LoadParsedSummariesSorted();
             if (AutoSyncTopProjects)
             {
-                var autoList = LoadAutoTopProjects(AutoProjectCount);
+                var autoList = BuildAutoTopProjects(summaries, AutoProjectCount);
                 if (autoList.Count > 0)
                     return autoList;
             }
-            return LoadProjects();
+            List<ProjectEntry> manual = LoadProjects();
+            EnrichManualProjects(manual, summaries);
+            return manual;
         }
 
         internal static bool AreProjectListsEqual(List<ProjectEntry> a, List<ProjectEntry> b)
@@ -752,21 +919,37 @@ namespace AntigravitySidebar
             {
                 if (!string.Equals(a[i].Label, b[i].Label, StringComparison.Ordinal) ||
                     !string.Equals(a[i].Query, b[i].Query, StringComparison.Ordinal) ||
-                    a[i].IsProjectSearch != b[i].IsProjectSearch)
+                    !string.Equals(a[i].ProjectName, b[i].ProjectName, StringComparison.Ordinal) ||
+                    !string.Equals(a[i].ActiveConvTitle, b[i].ActiveConvTitle, StringComparison.Ordinal) ||
+                    a[i].IsProjectSearch != b[i].IsProjectSearch ||
+                    a[i].IsProjectGroup != b[i].IsProjectGroup)
+                    return false;
+            }
+            return true;
+        }
+
+        internal static bool AreProjectListsRoutingEqual(List<ProjectEntry> a, List<ProjectEntry> b)
+        {
+            if (!AreProjectListsEqual(a, b)) return false;
+            if (a == null || b == null) return true;
+            for (int i = 0; i < a.Count; i++)
+            {
+                if (!string.Equals(a[i].ConversationId, b[i].ConversationId, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(a[i].ProjectId, b[i].ProjectId, StringComparison.OrdinalIgnoreCase) ||
+                    a[i].IsRunning != b[i].IsRunning)
                     return false;
             }
             return true;
         }
 
         // Pure zero-dependency protobuf reader for Antigravity's agyhub_summaries_proto.pb (Running first, then recent activity)
-        internal static List<ProjectEntry> LoadAutoTopProjects(int maxCount)
+        private static List<AutoConvSummary> LoadParsedSummariesSorted()
         {
-            var result = new List<ProjectEntry>();
-            if (maxCount <= 0) return result;
-            byte[] buf = ReadFileBytesShared(AntigravitySummariesProtoFile);
-            if (buf == null || buf.Length == 0) return result;
-
             var summaries = new List<AutoConvSummary>();
+            byte[] buf = ReadFileBytesShared(AntigravitySummariesProtoFile);
+            if (buf == null || buf.Length == 0) return summaries;
+
+            Dictionary<string, string> projectNames = GetProjectNamesById();
             try
             {
                 int pos = 0;
@@ -783,8 +966,9 @@ namespace AntigravitySidebar
                         if (!TryReadVarint(buf, ref pos, end, out len)) break;
                         int entryEnd = pos + (int)len;
                         if (entryEnd < pos || entryEnd > end) break;
-                        AutoConvSummary item = ParseSummaryMapEntry(buf, pos, entryEnd);
-                        if (item != null) summaries.Add(item);
+                        AutoConvSummary item = ParseSummaryMapEntry(buf, pos, entryEnd, projectNames);
+                        if (item != null && !item.IsArchived)
+                            summaries.Add(item);
                         pos = entryEnd;
                     }
                     else
@@ -802,20 +986,165 @@ namespace AntigravitySidebar
                 if (cmp != 0) return cmp;
                 return y.LastModifiedNano.CompareTo(x.LastModifiedNano);
             });
+            return summaries;
+        }
 
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static List<ProjectEntry> BuildAutoTopProjects(List<AutoConvSummary> summaries, int maxCount)
+        {
+            var result = new List<ProjectEntry>();
+            if (maxCount <= 0 || summaries == null || summaries.Count == 0) return result;
+
+            var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenLabels = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < summaries.Count && result.Count < maxCount; i++)
             {
-                string title = summaries[i].Title;
-                if (string.IsNullOrEmpty(title) || !seen.Add(title)) continue;
-                result.Add(new ProjectEntry
+                AutoConvSummary s = summaries[i];
+                if (s == null || string.IsNullOrEmpty(s.Title)) continue;
+
+                if (s.HasProject)
                 {
-                    Label = title,
-                    Query = title,
-                    IsProjectSearch = false
-                });
+                    string projKey = !string.IsNullOrEmpty(s.ProjectId) ? ("p:" + s.ProjectId) : ("w:" + s.ProjectName);
+                    if (!seenKeys.Add(projKey)) continue;
+
+                    string displayLabel = !string.IsNullOrEmpty(s.ProjectName) ? s.ProjectName : s.Title;
+                    seenLabels.Add(displayLabel);
+                    result.Add(new ProjectEntry
+                    {
+                        Label = displayLabel,
+                        Query = s.Title,
+                        ConversationId = s.ConversationId ?? string.Empty,
+                        ProjectId = s.ProjectId ?? string.Empty,
+                        ProjectName = s.ProjectName ?? string.Empty,
+                        ActiveConvTitle = s.Title,
+                        IsProjectSearch = false,
+                        IsProjectGroup = true,
+                        IsRunning = s.IsRunning
+                    });
+                }
+                else
+                {
+                    string convKey = !string.IsNullOrEmpty(s.ConversationId) ? ("c:" + s.ConversationId) : ("t:" + s.Title);
+                    if (!seenKeys.Add(convKey) || !seenLabels.Add(s.Title)) continue;
+
+                    result.Add(new ProjectEntry
+                    {
+                        Label = s.Title,
+                        Query = s.Title,
+                        ConversationId = s.ConversationId ?? string.Empty,
+                        ProjectId = string.Empty,
+                        ProjectName = string.Empty,
+                        ActiveConvTitle = s.Title,
+                        IsProjectSearch = false,
+                        IsProjectGroup = false,
+                        IsRunning = s.IsRunning
+                    });
+                }
             }
             return result;
+        }
+
+        private static void EnrichManualProjects(List<ProjectEntry> entries, List<AutoConvSummary> summaries)
+        {
+            if (entries == null || entries.Count == 0 || summaries == null || summaries.Count == 0) return;
+
+            for (int i = 0; i < entries.Count; i++)
+            {
+                ProjectEntry e = entries[i];
+                if (e == null) continue;
+                string q = (e.Query ?? string.Empty).Trim();
+                string lb = (e.Label ?? string.Empty).Trim();
+                if (q.Length == 0 && lb.Length == 0) continue;
+
+                AutoConvSummary best = null;
+                int bestTier = int.MaxValue;
+                bool matchedViaProject = e.IsProjectSearch;
+
+                for (int j = 0; j < summaries.Count; j++)
+                {
+                    AutoConvSummary s = summaries[j];
+                    string pn = s.ProjectName ?? string.Empty;
+                    string wf = s.WorkspaceFolderName ?? string.Empty;
+                    string ct = s.Title ?? string.Empty;
+
+                    int tier = int.MaxValue;
+                    bool viaProj = e.IsProjectSearch;
+
+                    if (e.IsProjectSearch)
+                    {
+                        if (EqualsIgnoreCase(pn, q) || EqualsIgnoreCase(wf, q))
+                            tier = 1;
+                        else if (ContainsEither(pn, q) || ContainsEither(wf, q))
+                            tier = 2;
+                        else if (lb.Length >= 2 && (ContainsEither(pn, lb) || ContainsEither(wf, lb)))
+                            tier = 3;
+                    }
+                    else
+                    {
+                        if (EqualsIgnoreCase(pn, q) || EqualsIgnoreCase(wf, q))
+                        {
+                            tier = 1;
+                            viaProj = s.HasProject;
+                        }
+                        else if (EqualsIgnoreCase(ct, q))
+                        {
+                            tier = 2;
+                            viaProj = false;
+                        }
+                        else if (ContainsEither(pn, q) || ContainsEither(wf, q))
+                        {
+                            tier = 3;
+                            viaProj = s.HasProject;
+                        }
+                        else if (ContainsEither(ct, q))
+                        {
+                            tier = 4;
+                            viaProj = false;
+                        }
+                        else if (lb.Length >= 2 && (ContainsEither(pn, lb) || ContainsEither(wf, lb)))
+                        {
+                            tier = 5;
+                            viaProj = s.HasProject;
+                        }
+                        else if (lb.Length >= 2 && ContainsEither(ct, lb))
+                        {
+                            tier = 6;
+                            viaProj = false;
+                        }
+                    }
+
+                    if (tier < bestTier)
+                    {
+                        bestTier = tier;
+                        best = s;
+                        matchedViaProject = viaProj;
+                        if (tier == 1) break; // summaries already sorted by Running first + most recent!
+                    }
+                }
+
+                if (best != null)
+                {
+                    e.ConversationId = best.ConversationId ?? string.Empty;
+                    e.ProjectId = best.HasProject ? (best.ProjectId ?? string.Empty) : string.Empty;
+                    e.ProjectName = best.ProjectName ?? string.Empty;
+                    e.ActiveConvTitle = best.Title ?? string.Empty;
+                    e.IsProjectGroup = matchedViaProject && best.HasProject;
+                    e.IsRunning = best.IsRunning;
+                }
+            }
+        }
+
+        private static bool EqualsIgnoreCase(string a, string b)
+        {
+            return !string.IsNullOrEmpty(a) && !string.IsNullOrEmpty(b) &&
+                   string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool ContainsEither(string hay, string needle)
+        {
+            if (string.IsNullOrEmpty(hay) || string.IsNullOrEmpty(needle)) return false;
+            if (hay.IndexOf(needle, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (hay.Length >= 2 && needle.IndexOf(hay, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
         }
 
         private static byte[] ReadFileBytesShared(string path)
@@ -851,9 +1180,10 @@ namespace AntigravitySidebar
             return null;
         }
 
-        private static AutoConvSummary ParseSummaryMapEntry(byte[] buf, int start, int end)
+        private static AutoConvSummary ParseSummaryMapEntry(byte[] buf, int start, int end, Dictionary<string, string> projectNames)
         {
             int pos = start;
+            string convId = string.Empty;
             int valStart = -1, valEnd = -1;
             while (pos < end)
             {
@@ -861,7 +1191,16 @@ namespace AntigravitySidebar
                 if (!TryReadVarint(buf, ref pos, end, out tag)) return null;
                 int fn = (int)(tag >> 3);
                 int wt = (int)(tag & 7);
-                if (fn == 2 && wt == 2)
+                if (fn == 1 && wt == 2)
+                {
+                    ulong len;
+                    if (!TryReadVarint(buf, ref pos, end, out len)) return null;
+                    int subEnd = pos + (int)len;
+                    if (subEnd < pos || subEnd > end) return null;
+                    convId = Encoding.UTF8.GetString(buf, pos, (int)len).Trim();
+                    pos = subEnd;
+                }
+                else if (fn == 2 && wt == 2)
                 {
                     ulong len;
                     if (!TryReadVarint(buf, ref pos, end, out len)) return null;
@@ -880,11 +1219,15 @@ namespace AntigravitySidebar
 
             string title = string.Empty;
             string customTitle = string.Empty;
+            string workspaceUri = string.Empty;
+            string metaWorkspaceUri = string.Empty;
+            string projectId = string.Empty;
             long tsSec = 0;
             long tsNano = 0;
             ulong status = 0;
             ulong notFullyIdle = 0;
             bool isSubagent = false;
+            bool isArchived = false;
 
             pos = valStart;
             while (pos < valEnd)
@@ -915,6 +1258,16 @@ namespace AntigravitySidebar
                 {
                     if (!TryReadVarint(buf, ref pos, valEnd, out status)) break;
                 }
+                else if (fn == 9 && wt == 2)
+                {
+                    ulong len;
+                    if (!TryReadVarint(buf, ref pos, valEnd, out len)) break;
+                    int subEnd = pos + (int)len;
+                    if (subEnd < pos || subEnd > valEnd) break;
+                    string u = ParseFirstStringField(buf, pos, subEnd);
+                    if (!string.IsNullOrEmpty(u)) workspaceUri = u;
+                    pos = subEnd;
+                }
                 else if (fn == 21 && wt == 0)
                 {
                     if (!TryReadVarint(buf, ref pos, valEnd, out notFullyIdle)) break;
@@ -925,8 +1278,11 @@ namespace AntigravitySidebar
                     if (!TryReadVarint(buf, ref pos, valEnd, out len)) break;
                     int subEnd = pos + (int)len;
                     if (subEnd < pos || subEnd > valEnd) break;
-                    string ct = ParseAnnotationsTitle(buf, pos, subEnd);
+                    string ct;
+                    bool arch;
+                    ParseAnnotationsFields(buf, pos, subEnd, out ct, out arch);
                     if (!string.IsNullOrEmpty(ct)) customTitle = ct;
+                    if (arch) isArchived = true;
                     pos = subEnd;
                 }
                 else if (fn == 17 && wt == 2)
@@ -935,7 +1291,13 @@ namespace AntigravitySidebar
                     if (!TryReadVarint(buf, ref pos, valEnd, out len)) break;
                     int subEnd = pos + (int)len;
                     if (subEnd < pos || subEnd > valEnd) break;
-                    if (ParseMetadataIsSubagent(buf, pos, subEnd)) isSubagent = true;
+                    bool sub;
+                    string pid;
+                    string mUri;
+                    ParseMetadataFields(buf, pos, subEnd, out sub, out pid, out mUri);
+                    if (sub) isSubagent = true;
+                    if (!string.IsNullOrEmpty(pid)) projectId = pid;
+                    if (!string.IsNullOrEmpty(mUri)) metaWorkspaceUri = mUri;
                     pos = subEnd;
                 }
                 else
@@ -944,17 +1306,60 @@ namespace AntigravitySidebar
                 }
             }
 
-            if (isSubagent) return null;
+            if (isSubagent || isArchived) return null;
             string effectiveTitle = !string.IsNullOrEmpty(customTitle) ? customTitle : title;
             if (string.IsNullOrEmpty(effectiveTitle)) return null;
 
+            string folderName = ExtractFolderNameFromUri(!string.IsNullOrEmpty(workspaceUri) ? workspaceUri : metaWorkspaceUri);
+            bool isOutsideProj = string.IsNullOrEmpty(projectId) || projectId.StartsWith("outside-", StringComparison.OrdinalIgnoreCase);
+            string cleanProjId = isOutsideProj ? string.Empty : projectId;
+            string projectName = string.Empty;
+            if (!string.IsNullOrEmpty(cleanProjId) && projectNames != null)
+            {
+                string mapped;
+                if (projectNames.TryGetValue(cleanProjId, out mapped) && !string.IsNullOrEmpty(mapped))
+                    projectName = mapped;
+            }
+            if (string.IsNullOrEmpty(projectName) && !string.IsNullOrEmpty(folderName))
+                projectName = folderName;
+
+            bool hasProject = !string.IsNullOrEmpty(cleanProjId) || !string.IsNullOrEmpty(projectName);
+
             return new AutoConvSummary
             {
+                ConversationId = convId,
                 Title = effectiveTitle,
+                ProjectId = cleanProjId,
+                ProjectName = projectName,
+                WorkspaceFolderName = folderName,
+                HasProject = hasProject,
                 IsRunning = (status == 2 || notFullyIdle != 0),
+                IsArchived = false,
                 LastModifiedSec = tsSec,
                 LastModifiedNano = tsNano
             };
+        }
+
+        private static string ParseFirstStringField(byte[] buf, int start, int end)
+        {
+            int pos = start;
+            while (pos < end)
+            {
+                ulong tag;
+                if (!TryReadVarint(buf, ref pos, end, out tag)) return string.Empty;
+                int fn = (int)(tag >> 3);
+                int wt = (int)(tag & 7);
+                if (fn == 1 && wt == 2)
+                {
+                    ulong len;
+                    if (!TryReadVarint(buf, ref pos, end, out len)) return string.Empty;
+                    int subEnd = pos + (int)len;
+                    if (subEnd < pos || subEnd > end) return string.Empty;
+                    return Encoding.UTF8.GetString(buf, pos, (int)len).Trim();
+                }
+                if (!SkipProtoField(buf, ref pos, end, wt)) return string.Empty;
+            }
+            return string.Empty;
         }
 
         private static void ParseProtoTimestamp(byte[] buf, int start, int end, out long sec, out long nano)
@@ -987,61 +1392,100 @@ namespace AntigravitySidebar
             }
         }
 
-        private static string ParseAnnotationsTitle(byte[] buf, int start, int end)
+        private static void ParseAnnotationsFields(byte[] buf, int start, int end, out string customTitle, out bool isArchived)
         {
+            customTitle = string.Empty;
+            isArchived = false;
             int pos = start;
             while (pos < end)
             {
                 ulong tag;
-                if (!TryReadVarint(buf, ref pos, end, out tag)) return string.Empty;
+                if (!TryReadVarint(buf, ref pos, end, out tag)) return;
                 int fn = (int)(tag >> 3);
                 int wt = (int)(tag & 7);
                 if (fn == 1 && wt == 2)
                 {
                     ulong len;
-                    if (!TryReadVarint(buf, ref pos, end, out len)) return string.Empty;
+                    if (!TryReadVarint(buf, ref pos, end, out len)) return;
                     int subEnd = pos + (int)len;
-                    if (subEnd < pos || subEnd > end) return string.Empty;
-                    return Encoding.UTF8.GetString(buf, pos, (int)len).Trim();
+                    if (subEnd < pos || subEnd > end) return;
+                    customTitle = Encoding.UTF8.GetString(buf, pos, (int)len).Trim();
+                    pos = subEnd;
+                }
+                else if (fn == 4 && wt == 0)
+                {
+                    ulong archVal;
+                    if (!TryReadVarint(buf, ref pos, end, out archVal)) return;
+                    if (archVal != 0) isArchived = true;
                 }
                 else
                 {
-                    if (!SkipProtoField(buf, ref pos, end, wt)) return string.Empty;
+                    if (!SkipProtoField(buf, ref pos, end, wt)) return;
                 }
             }
-            return string.Empty;
         }
 
-        private static bool ParseMetadataIsSubagent(byte[] buf, int start, int end)
+        private static void ParseMetadataFields(byte[] buf, int start, int end, out bool isSubagent, out string projectId, out string workspaceUri)
         {
+            isSubagent = false;
+            projectId = string.Empty;
+            workspaceUri = string.Empty;
             int pos = start;
             while (pos < end)
             {
                 ulong tag;
-                if (!TryReadVarint(buf, ref pos, end, out tag)) return false;
+                if (!TryReadVarint(buf, ref pos, end, out tag)) return;
                 int fn = (int)(tag >> 3);
                 int wt = (int)(tag & 7);
-                if ((fn == 4 || fn == 5) && wt == 2)
+                if (fn == 1 && wt == 2)
                 {
                     ulong len;
-                    if (!TryReadVarint(buf, ref pos, end, out len)) return false;
+                    if (!TryReadVarint(buf, ref pos, end, out len)) return;
                     int subEnd = pos + (int)len;
-                    if (subEnd < pos || subEnd > end) return false;
-                    if (len > 0) return true; // non-empty agent_name or parent_conversation_id
+                    if (subEnd < pos || subEnd > end) return;
+                    string u = ParseFirstStringField(buf, pos, subEnd);
+                    if (!string.IsNullOrEmpty(u)) workspaceUri = u;
+                    pos = subEnd;
+                }
+                else if ((fn == 4 || fn == 5) && wt == 2)
+                {
+                    ulong len;
+                    if (!TryReadVarint(buf, ref pos, end, out len)) return;
+                    int subEnd = pos + (int)len;
+                    if (subEnd < pos || subEnd > end) return;
+                    if (len > 0) isSubagent = true; // non-empty agent_name or parent_conversation_id
+                    pos = subEnd;
+                }
+                else if (fn == 7 && wt == 2)
+                {
+                    ulong len;
+                    if (!TryReadVarint(buf, ref pos, end, out len)) return;
+                    int subEnd = pos + (int)len;
+                    if (subEnd < pos || subEnd > end) return;
+                    if (string.IsNullOrEmpty(workspaceUri))
+                        workspaceUri = Encoding.UTF8.GetString(buf, pos, (int)len).Trim();
                     pos = subEnd;
                 }
                 else if (fn == 17 && wt == 0)
                 {
                     ulong depth;
-                    if (!TryReadVarint(buf, ref pos, end, out depth)) return false;
-                    if (depth > 0) return true; // nesting_depth > 0
+                    if (!TryReadVarint(buf, ref pos, end, out depth)) return;
+                    if (depth > 0) isSubagent = true; // nesting_depth > 0
+                }
+                else if (fn == 18 && wt == 2)
+                {
+                    ulong len;
+                    if (!TryReadVarint(buf, ref pos, end, out len)) return;
+                    int subEnd = pos + (int)len;
+                    if (subEnd < pos || subEnd > end) return;
+                    projectId = Encoding.UTF8.GetString(buf, pos, (int)len).Trim();
+                    pos = subEnd;
                 }
                 else
                 {
-                    if (!SkipProtoField(buf, ref pos, end, wt)) return false;
+                    if (!SkipProtoField(buf, ref pos, end, wt)) return;
                 }
             }
-            return false;
         }
 
         private static bool TryReadVarint(byte[] buf, ref int pos, int end, out ulong value)
@@ -1122,7 +1566,7 @@ namespace AntigravitySidebar
                             query = query.Substring(2).Trim();
                         }
                         if (query.Length > 0)
-                            list.Add(new ProjectEntry { Label = label, Query = query, IsProjectSearch = isProj });
+                            list.Add(new ProjectEntry { Label = label, Query = query, IsProjectSearch = isProj, IsProjectGroup = isProj });
                     }
                 }
             }
@@ -1137,6 +1581,35 @@ namespace AntigravitySidebar
             var sb = new StringBuilder(len + 2);
             GetWindowText(hwnd, sb, sb.Capacity);
             return sb.ToString();
+        }
+
+        internal static void ParseWindowTitleParts(string rawTitle, out string convTitle, out string projectName)
+        {
+            convTitle = string.Empty;
+            projectName = string.Empty;
+            if (string.IsNullOrEmpty(rawTitle)) return;
+
+            string t = rawTitle.Trim();
+            const string suffix = " - Antigravity";
+            if (t.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                t = t.Substring(0, t.Length - suffix.Length).Trim();
+
+            int sep = t.LastIndexOf(" - ", StringComparison.Ordinal);
+            if (sep > 0)
+            {
+                convTitle = t.Substring(0, sep).Trim();
+                string rhs = t.Substring(sep + 3).Trim();
+                if (!rhs.Equals("Antigravity", StringComparison.OrdinalIgnoreCase) &&
+                    !rhs.EndsWith("...", StringComparison.Ordinal) &&
+                    !rhs.EndsWith("…", StringComparison.Ordinal))
+                {
+                    projectName = rhs;
+                }
+            }
+            else
+            {
+                convTitle = t;
+            }
         }
 
         internal static void SwitchAntigravityTo(IntPtr hwnd, ProjectEntry entry)
@@ -2373,34 +2846,128 @@ namespace AntigravitySidebar
 
         public void SyncActiveByWindowTitle(string title, bool redrawIfChanged)
         {
+            SyncActiveState(null, title, redrawIfChanged);
+        }
+
+        public void SyncActiveState(ActiveRouteInfo route, string fallbackWindowTitle, bool redrawIfChanged)
+        {
             if (_projects.Count == 0) return;
             int found = -1;
-            if (!string.IsNullOrEmpty(title))
-            {
-                string convTitle = title.Trim();
-                int sep = convTitle.IndexOf(" - ", StringComparison.Ordinal);
-                if (sep > 0) convTitle = convTitle.Substring(0, sep).Trim();
 
-                // Pass 1: exact match against conversation title
+            // Pass 1: Exact ProjectId UUID match for project-group pills (immune to window title truncation & new chats!)
+            if (route != null && !string.IsNullOrEmpty(route.ProjectId))
+            {
                 for (int i = 0; i < _projects.Count; i++)
                 {
-                    if (convTitle.Equals(_projects[i].Query, StringComparison.OrdinalIgnoreCase) ||
-                        convTitle.Equals(_projects[i].Label, StringComparison.OrdinalIgnoreCase))
+                    if (_projects[i].IsProjectGroup &&
+                        !string.IsNullOrEmpty(_projects[i].ProjectId) &&
+                        string.Equals(_projects[i].ProjectId, route.ProjectId, StringComparison.OrdinalIgnoreCase))
                     {
                         found = i;
                         break;
                     }
                 }
+            }
 
-                // Pass 2: longest substring match fallback (handles manual short aliases)
+            // Pass 2: Exact ConversationId UUID match
+            if (found < 0 && route != null && !string.IsNullOrEmpty(route.ConversationId))
+            {
+                for (int i = 0; i < _projects.Count; i++)
+                {
+                    if (!string.IsNullOrEmpty(_projects[i].ConversationId) &&
+                        string.Equals(_projects[i].ConversationId, route.ConversationId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        found = i;
+                        break;
+                    }
+                }
+            }
+
+            // Pass 3: Untruncated UIA Document ProjectName / ConversationTitle match
+            if (found < 0 && route != null)
+            {
+                if (!string.IsNullOrEmpty(route.ProjectName))
+                {
+                    for (int i = 0; i < _projects.Count; i++)
+                    {
+                        if (_projects[i].IsProjectGroup &&
+                            (string.Equals(_projects[i].ProjectName, route.ProjectName, StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(_projects[i].Label, route.ProjectName, StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(_projects[i].Query, route.ProjectName, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            found = i;
+                            break;
+                        }
+                    }
+                }
+                if (found < 0 && !string.IsNullOrEmpty(route.ConversationTitle))
+                {
+                    for (int i = 0; i < _projects.Count; i++)
+                    {
+                        if (string.Equals(_projects[i].ActiveConvTitle, route.ConversationTitle, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(_projects[i].Query, route.ConversationTitle, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(_projects[i].Label, route.ConversationTitle, StringComparison.OrdinalIgnoreCase))
+                        {
+                            found = i;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Pass 4: Win32 window title fallback (instant 0ms path before first async UIA probe returns)
+            string title = !string.IsNullOrEmpty(fallbackWindowTitle)
+                ? fallbackWindowTitle
+                : (route != null ? route.WindowTitle : string.Empty);
+
+            if (found < 0 && !string.IsNullOrEmpty(title))
+            {
+                string convTitle;
+                string projName;
+                Native.ParseWindowTitleParts(title, out convTitle, out projName);
+
+                if (!string.IsNullOrEmpty(projName))
+                {
+                    for (int i = 0; i < _projects.Count; i++)
+                    {
+                        if (_projects[i].IsProjectGroup &&
+                            (string.Equals(_projects[i].ProjectName, projName, StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(_projects[i].Label, projName, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            found = i;
+                            break;
+                        }
+                    }
+                }
+
+                if (found < 0 && !string.IsNullOrEmpty(convTitle))
+                {
+                    for (int i = 0; i < _projects.Count; i++)
+                    {
+                        if (string.Equals(_projects[i].ActiveConvTitle, convTitle, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(_projects[i].Query, convTitle, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(_projects[i].Label, convTitle, StringComparison.OrdinalIgnoreCase))
+                        {
+                            found = i;
+                            break;
+                        }
+                    }
+                }
+
                 if (found < 0)
                 {
                     int bestLen = -1;
                     for (int i = 0; i < _projects.Count; i++)
                     {
+                        string ac = _projects[i].ActiveConvTitle ?? string.Empty;
+                        string pn = _projects[i].ProjectName ?? string.Empty;
                         string q = _projects[i].Query ?? string.Empty;
                         string lb = _projects[i].Label ?? string.Empty;
                         int matchedLen = -1;
+                        if (ac.Length > 0 && title.IndexOf(ac, StringComparison.OrdinalIgnoreCase) >= 0)
+                            matchedLen = Math.Max(matchedLen, ac.Length);
+                        if (pn.Length > 0 && title.IndexOf(pn, StringComparison.OrdinalIgnoreCase) >= 0)
+                            matchedLen = Math.Max(matchedLen, pn.Length);
                         if (q.Length > 0 && title.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0)
                             matchedLen = Math.Max(matchedLen, q.Length);
                         if (lb.Length > 0 && title.IndexOf(lb, StringComparison.OrdinalIgnoreCase) >= 0)
@@ -2413,7 +2980,7 @@ namespace AntigravitySidebar
                     }
                 }
             }
-            // Also clears _activeProj to -1 if user navigated to a conversation not in current top bar!
+
             if (found != _activeProj)
             {
                 _activeProj = found;
@@ -2968,7 +3535,7 @@ namespace AntigravitySidebar
                 _hoverPin = hpin;
                 Cursor = (hp >= 0 || ha || hs || hpin) ? Cursors.Hand : Cursors.Default;
                 if (hp >= 0 && hp < _projects.Count)
-                    UpdateHoverTip(_projects[hp].Label);
+                    UpdateHoverTip(_projects[hp].BuildHoverTip());
                 else if (ha)
                     UpdateHoverTip("新建对话 (Ctrl+N)");
                 else if (hs)
@@ -3084,46 +3651,362 @@ namespace AntigravitySidebar
         }
     }
 
-    // --- Zero-Typing UIA Switcher + Exact Modal-Unmount Verifier ---
+    // --- Tier-1 Zero-Modal Direct SPA Router + Tier-2 Hardware-Curtained Bilingual UIA Modal Fallback ---
     // Kept in its own class so Program.Main() never loads UIAutomationClient.dll on fast F11 trigger (~25ms)!
     internal static class UiaProjectSwitcher
     {
+        private enum DirectSwitchResult
+        {
+            AlreadyActive = 0,
+            Switched = 1,
+            NeedModalFallback = 2
+        }
+
+        private struct SidebarLinkCandidate
+        {
+            public AutomationElement Element;
+            public string Name;
+            public string Url;
+            public string ConvId;
+            public string NewChatProjectId;
+            public string OwnerProjectId;
+        }
+
         private static readonly Condition CondWindow = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Window);
+        private static readonly Condition CondDocument = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document);
+        private static readonly Condition CondHyperlink = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink);
         private static readonly Condition CondListItem = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem);
         private static readonly Condition CondComboBox = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox);
         private static readonly Condition CondEdit = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit);
+        private static readonly Condition CondWebDomProbe = new OrCondition(
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink),
+            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Window));
         private static readonly Condition CondSearchBtn = new AndCondition(
             new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
-            new PropertyCondition(AutomationElement.NameProperty, "Search Conversations"));
+            new OrCondition(
+                new PropertyCondition(AutomationElement.NameProperty, "搜索对话"),
+                new PropertyCondition(AutomationElement.NameProperty, "Search Conversations")));
+
+        private static int _warmUpInFlight = 0;
+        private static IntPtr _lastWarmedHwnd = IntPtr.Zero;
+
+        // Pre-warms Chromium's lazy Blink Accessibility Tree off the UI thread so pill clicks hit warm DOM in 0ms!
+        internal static void WarmUpAccessibilityAsync(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd)) return;
+            if (Interlocked.CompareExchange(ref _warmUpInFlight, 1, 0) != 0) return;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    EnsureWebAccessibilityReady(hwnd, 480);
+                }
+                catch { }
+                finally
+                {
+                    Interlocked.Exchange(ref _warmUpInFlight, 0);
+                }
+            });
+        }
+
+        private static AutomationElement EnsureWebAccessibilityReady(IntPtr hwnd, int maxWaitMs)
+        {
+            if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd)) return null;
+            AutomationElement root = null;
+            try { root = AutomationElement.FromHandle(hwnd); }
+            catch { return null; }
+            if (root == null) return null;
+
+            if (_lastWarmedHwnd == hwnd && SafeFindFirst(root, CondWebDomProbe) != null)
+                return root;
+
+            PingRenderWidgetChildren(hwnd);
+            if (SafeFindFirst(root, CondWebDomProbe) != null)
+            {
+                _lastWarmedHwnd = hwnd;
+                return root;
+            }
+
+            if (maxWaitMs <= 0) return root;
+
+            var sw = Stopwatch.StartNew();
+            bool repinged = false;
+            while (sw.ElapsedMilliseconds < maxWaitMs)
+            {
+                Thread.Sleep(12);
+                if (!repinged && sw.ElapsedMilliseconds >= 130)
+                {
+                    repinged = true;
+                    PingRenderWidgetChildren(hwnd);
+                }
+                if (SafeFindFirst(root, CondWebDomProbe) != null)
+                {
+                    _lastWarmedHwnd = hwnd;
+                    return root;
+                }
+            }
+            return root;
+        }
+
+        private static void PingRenderWidgetChildren(IntPtr hwnd)
+        {
+            try
+            {
+                var renderChildren = new List<IntPtr>(4);
+                Native.EnumChildWindows(hwnd, (child, lParam) =>
+                {
+                    var sb = new StringBuilder(64);
+                    Native.GetClassName(child, sb, sb.Capacity);
+                    if (sb.ToString().Equals("Chrome_RenderWidgetHostHWND", StringComparison.OrdinalIgnoreCase))
+                        renderChildren.Add(child);
+                    return true;
+                }, IntPtr.Zero);
+
+                for (int i = 0; i < renderChildren.Count; i++)
+                {
+                    try
+                    {
+                        AutomationElement cel = AutomationElement.FromHandle(renderChildren[i]);
+                        if (cel != null)
+                        {
+                            var unused = cel.Current.ControlType;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+
+        internal static ActiveRouteInfo QueryActiveRoute(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd)) return null;
+            string winTitle = Native.GetTitle(hwnd);
+            AutomationElement root = EnsureWebAccessibilityReady(hwnd, 90);
+            if (root == null)
+            {
+                return BuildFallbackRouteFromWindowTitle(hwnd, winTitle);
+            }
+
+            AutomationElement mainDoc;
+            string docUrl;
+            string docName;
+            if (TryFindMainDocument(root, out mainDoc, out docUrl, out docName))
+            {
+                // Guard against Chromium's ~30ms async UIA Document attribute lag right after an instant SPA route jump
+                if (!string.IsNullOrEmpty(winTitle) && !string.IsNullOrEmpty(docName))
+                {
+                    string winConv, winProj;
+                    ParseDocumentDisplayTitle(winTitle, out winConv, out winProj);
+                    string docConv, docProj;
+                    ParseDocumentDisplayTitle(docName, out docConv, out docProj);
+                    string cleanWinConv = winConv.TrimEnd('.', '…').Trim();
+                    if (cleanWinConv.Length >= 2 && docConv.Length > 0 &&
+                        !docConv.StartsWith(cleanWinConv, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Thread.Sleep(40);
+                        winTitle = Native.GetTitle(hwnd);
+                        TryFindMainDocument(root, out mainDoc, out docUrl, out docName);
+                    }
+                }
+
+                string convTitle;
+                string projName;
+                ParseDocumentDisplayTitle(docName, out convTitle, out projName);
+                return new ActiveRouteInfo
+                {
+                    Hwnd = hwnd,
+                    ConversationId = ExtractConversationIdFromUrl(docUrl),
+                    ProjectId = ExtractProjectIdFromUrl(docUrl),
+                    ConversationTitle = convTitle,
+                    ProjectName = projName,
+                    WindowTitle = winTitle
+                };
+            }
+
+            return BuildFallbackRouteFromWindowTitle(hwnd, winTitle);
+        }
+
+        private static ActiveRouteInfo BuildFallbackRouteFromWindowTitle(IntPtr hwnd, string winTitle)
+        {
+            string convTitle;
+            string projName;
+            ParseDocumentDisplayTitle(winTitle, out convTitle, out projName);
+            return new ActiveRouteInfo
+            {
+                Hwnd = hwnd,
+                ConversationId = string.Empty,
+                ProjectId = string.Empty,
+                ConversationTitle = convTitle,
+                ProjectName = projName,
+                WindowTitle = winTitle ?? string.Empty
+            };
+        }
+
+        internal static void ParseDocumentDisplayTitle(string rawTitle, out string convTitle, out string projectName)
+        {
+            convTitle = string.Empty;
+            projectName = string.Empty;
+            if (string.IsNullOrEmpty(rawTitle)) return;
+
+            string t = rawTitle.Trim();
+            const string suffix = " - Antigravity";
+            if (t.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                t = t.Substring(0, t.Length - suffix.Length).Trim();
+
+            int sep = t.LastIndexOf(" - ", StringComparison.Ordinal);
+            if (sep > 0)
+            {
+                convTitle = t.Substring(0, sep).Trim();
+                string rhs = t.Substring(sep + 3).Trim();
+                // Guard against truncated Win32 title like "长标题 - Antigravity..." without dropping projects named "Antigravity..."
+                if (!rhs.Equals("Antigravity", StringComparison.OrdinalIgnoreCase) &&
+                    !rhs.EndsWith("...", StringComparison.Ordinal) &&
+                    !rhs.EndsWith("…", StringComparison.Ordinal))
+                    projectName = rhs;
+            }
+            else
+            {
+                convTitle = t;
+            }
+        }
+
+        internal static string ExtractConversationIdFromUrl(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return string.Empty;
+            int idx = url.IndexOf("/c/", StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return string.Empty;
+            int start = idx + 3;
+            int end = start;
+            while (end < url.Length)
+            {
+                char ch = url[end];
+                if (ch == '?' || ch == '&' || ch == '#' || ch == '/') break;
+                end++;
+            }
+            return (end > start) ? url.Substring(start, end - start).Trim() : string.Empty;
+        }
+
+        internal static string ExtractProjectIdFromUrl(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return string.Empty;
+            int idx = url.IndexOf("?project=", StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) idx = url.IndexOf("&project=", StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return string.Empty;
+            int start = idx + 9;
+            int end = start;
+            while (end < url.Length)
+            {
+                char ch = url[end];
+                if (ch == '&' || ch == '#' || ch == '/') break;
+                end++;
+            }
+            return (end > start) ? url.Substring(start, end - start).Trim() : string.Empty;
+        }
+
+        internal static bool IsAlreadyActive(ActiveRouteInfo route, string windowTitle, ProjectEntry entry, string preferredConvId)
+        {
+            if (entry == null) return false;
+
+            if (route != null)
+            {
+                if (entry.IsProjectGroup && !string.IsNullOrEmpty(entry.ProjectId) && !string.IsNullOrEmpty(route.ProjectId))
+                {
+                    if (string.Equals(entry.ProjectId, route.ProjectId, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+
+                string targetCid = !string.IsNullOrEmpty(preferredConvId) ? preferredConvId : entry.ConversationId;
+                if (!string.IsNullOrEmpty(targetCid) && !string.IsNullOrEmpty(route.ConversationId))
+                {
+                    if (string.Equals(targetCid, route.ConversationId, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+
+                if (entry.IsProjectGroup && !string.IsNullOrEmpty(entry.ProjectName) && !string.IsNullOrEmpty(route.ProjectName))
+                {
+                    if (string.Equals(entry.ProjectName, route.ProjectName, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+
+                if (!entry.IsProjectGroup && !string.IsNullOrEmpty(route.ConversationTitle))
+                {
+                    string targetTitle = !string.IsNullOrEmpty(entry.ActiveConvTitle) ? entry.ActiveConvTitle : entry.Query;
+                    if (!string.IsNullOrEmpty(targetTitle) &&
+                        string.Equals(route.ConversationTitle, targetTitle, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+            }
+
+            return IsAlreadyActiveTitle(windowTitle, entry);
+        }
 
         internal static bool IsAlreadyActiveTitle(string windowTitle, ProjectEntry entry)
         {
-            if (entry == null || entry.IsProjectSearch || string.IsNullOrEmpty(windowTitle)) return false;
-            int sep = windowTitle.IndexOf(" - ", StringComparison.Ordinal);
-            string convTitle = (sep > 0) ? windowTitle.Substring(0, sep).Trim() : windowTitle.Trim();
-            if (convTitle.Length == 0) return false;
-            return convTitle.IndexOf(entry.Query, StringComparison.OrdinalIgnoreCase) >= 0 ||
-                   convTitle.Equals(entry.Label, StringComparison.OrdinalIgnoreCase);
+            if (entry == null || string.IsNullOrEmpty(windowTitle)) return false;
+            string convTitle;
+            string projName;
+            ParseDocumentDisplayTitle(windowTitle, out convTitle, out projName);
+
+            if (entry.IsProjectGroup)
+            {
+                if (!string.IsNullOrEmpty(projName))
+                {
+                    if (!string.IsNullOrEmpty(entry.ProjectName) &&
+                        string.Equals(projName, entry.ProjectName, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                    if (!string.IsNullOrEmpty(entry.Label) &&
+                        string.Equals(projName, entry.Label, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+                if (!string.IsNullOrEmpty(convTitle) && !string.IsNullOrEmpty(entry.ActiveConvTitle) &&
+                    string.Equals(convTitle, entry.ActiveConvTitle, StringComparison.OrdinalIgnoreCase))
+                    return true;
+                return false;
+            }
+
+            if (entry.IsProjectSearch || convTitle.Length == 0) return false;
+            if (!string.IsNullOrEmpty(entry.ActiveConvTitle) &&
+                string.Equals(convTitle, entry.ActiveConvTitle, StringComparison.OrdinalIgnoreCase))
+                return true;
+            return (!string.IsNullOrEmpty(entry.Query) && convTitle.Equals(entry.Query, StringComparison.OrdinalIgnoreCase)) ||
+                   (!string.IsNullOrEmpty(entry.Label) && convTitle.Equals(entry.Label, StringComparison.OrdinalIgnoreCase));
         }
 
-        internal static void ExecuteSeamlessSwitch(
+        internal static ActiveRouteInfo ExecuteSeamlessSwitch(
             IntPtr hwnd,
             ProjectEntry entry,
+            string preferredConvId,
             string oldTitle,
             bool light,
-            ManualResetEventSlim titleChangedSignal)
+            ManualResetEventSlim titleChangedSignal,
+            Action ensureCurtainFrozen)
         {
-            if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd) || entry == null || string.IsNullOrEmpty(entry.Query))
-                return;
+            if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd) || entry == null)
+                return null;
+            if (string.IsNullOrEmpty(entry.Query) && string.IsNullOrEmpty(entry.ConversationId) && string.IsNullOrEmpty(entry.ProjectId))
+                return null;
+
+            AutomationElement root = EnsureWebAccessibilityReady(hwnd, 320);
+
+            // TIER 1: Zero-Modal, Zero-Curtain, Zero-Keystroke Direct React-Router SPA Navigation (~30-45ms)!
+            // Works even when Antigravity is narrow and left sidebar is visually collapsed off-canvas!
+            if (root != null)
+            {
+                ActiveRouteInfo directRoute;
+                DirectSwitchResult directResult = TrySwitchDirectViaHyperlink(hwnd, root, entry, preferredConvId, oldTitle, titleChangedSignal, out directRoute);
+                if (directResult == DirectSwitchResult.AlreadyActive || directResult == DirectSwitchResult.Switched)
+                {
+                    return directRoute ?? QueryActiveRouteFromRoot(hwnd, root);
+                }
+            }
+
+            // TIER 2: Fallback for collapsed project groups or deep older conversations not mounted in sidebar links.
+            // Raise hardware-synchronized ULW_OPAQUE curtain ONLY when we actually need to open the search modal!
+            if (ensureCurtainFrozen != null)
+                ensureCurtainFrozen();
 
             bool invoked = false;
-            AutomationElement root = null;
-            try
-            {
-                root = AutomationElement.FromHandle(hwnd);
-            }
-            catch { root = null; }
-
             if (root != null)
             {
                 try
@@ -3140,7 +4023,7 @@ namespace AntigravitySidebar
             }
             else
             {
-                // Fallback if UIA root unavailable
+                // Ultimate fallback if UIA root completely unavailable
                 if (Native.GetForegroundWindow() != hwnd)
                 {
                     Native.ForceFocus(hwnd);
@@ -3179,25 +4062,328 @@ namespace AntigravitySidebar
             }
             else
             {
-                // 0-match query dismissed -> flush compositor twice so the dismissed search dialog never flashes for 1 frame!
                 Native.DwmFlush();
                 Thread.Sleep(16);
                 Native.DwmFlush();
             }
+
+            return (root != null) ? QueryActiveRouteFromRoot(hwnd, root) : BuildFallbackRouteFromWindowTitle(hwnd, Native.GetTitle(hwnd));
+        }
+
+        private static ActiveRouteInfo QueryActiveRouteFromRoot(IntPtr hwnd, AutomationElement root)
+        {
+            string winTitle = Native.GetTitle(hwnd);
+            AutomationElement doc;
+            string url;
+            string docName;
+            if (root != null && TryFindMainDocument(root, out doc, out url, out docName))
+            {
+                string convTitle;
+                string projName;
+                ParseDocumentDisplayTitle(docName, out convTitle, out projName);
+                return new ActiveRouteInfo
+                {
+                    Hwnd = hwnd,
+                    ConversationId = ExtractConversationIdFromUrl(url),
+                    ProjectId = ExtractProjectIdFromUrl(url),
+                    ConversationTitle = convTitle,
+                    ProjectName = projName,
+                    WindowTitle = winTitle
+                };
+            }
+            return BuildFallbackRouteFromWindowTitle(hwnd, winTitle);
+        }
+
+        private static DirectSwitchResult TrySwitchDirectViaHyperlink(
+            IntPtr hwnd,
+            AutomationElement root,
+            ProjectEntry entry,
+            string preferredConvId,
+            string oldTitle,
+            ManualResetEventSlim titleChangedSignal,
+            out ActiveRouteInfo resolvedRoute)
+        {
+            resolvedRoute = null;
+            try
+            {
+                // When a modal dialog is open, Radix/Base-UI marks the underlying app aria-hidden; let Tier-2 handle modal state cleanly.
+                if (SafeFindFirst(root, CondWindow) != null)
+                    return DirectSwitchResult.NeedModalFallback;
+
+                // Single UIA query (~25ms) fetches BOTH the active breadcrumb project AND all sidebar conversation links!
+                AutomationElementCollection rawLinks = SafeFindAll(root, CondHyperlink);
+                if (rawLinks == null || rawLinks.Count == 0)
+                    return DirectSwitchResult.NeedModalFallback;
+
+                var candidates = new List<SidebarLinkCandidate>(rawLinks.Count);
+                string runningOwnerProjId = string.Empty;
+                string breadcrumbProjId = string.Empty;
+                for (int i = 0; i < rawLinks.Count; i++)
+                {
+                    AutomationElement link = rawLinks[i];
+                    if (link == null) continue;
+                    string url = GetElementValue(link);
+                    if (string.IsNullOrEmpty(url)) continue;
+
+                    string nm = string.Empty;
+                    try { nm = (link.Current.Name ?? string.Empty).Trim(); } catch { }
+
+                    // Extract active project UUID straight from top breadcrumb ("项目：xxx" / "Project: xxx") with 0 extra UIA queries!
+                    if (nm.StartsWith("项目：", StringComparison.OrdinalIgnoreCase) ||
+                        nm.StartsWith("Project:", StringComparison.OrdinalIgnoreCase))
+                    {
+                        breadcrumbProjId = ExtractProjectIdFromUrl(url);
+                        continue;
+                    }
+
+                    string cid = ExtractConversationIdFromUrl(url);
+                    string newChatPid = string.IsNullOrEmpty(cid) ? ExtractProjectIdFromUrl(url) : string.Empty;
+                    if (!string.IsNullOrEmpty(newChatPid))
+                        runningOwnerProjId = newChatPid;
+
+                    candidates.Add(new SidebarLinkCandidate
+                    {
+                        Element = link,
+                        Name = nm,
+                        Url = url,
+                        ConvId = cid,
+                        NewChatProjectId = newChatPid,
+                        OwnerProjectId = !string.IsNullOrEmpty(cid) ? runningOwnerProjId : string.Empty
+                    });
+                }
+
+                if (entry.IsProjectGroup && !string.IsNullOrEmpty(entry.ProjectId) &&
+                    !string.IsNullOrEmpty(breadcrumbProjId) &&
+                    string.Equals(entry.ProjectId, breadcrumbProjId, StringComparison.OrdinalIgnoreCase))
+                {
+                    resolvedRoute = new ActiveRouteInfo
+                    {
+                        Hwnd = hwnd,
+                        ConversationId = !string.IsNullOrEmpty(preferredConvId) ? preferredConvId : (entry.ConversationId ?? string.Empty),
+                        ProjectId = entry.ProjectId,
+                        ConversationTitle = entry.ActiveConvTitle ?? string.Empty,
+                        ProjectName = entry.ProjectName ?? entry.Label ?? string.Empty,
+                        WindowTitle = oldTitle
+                    };
+                    return DirectSwitchResult.AlreadyActive;
+                }
+
+                if (candidates.Count == 0)
+                    return DirectSwitchResult.NeedModalFallback;
+
+                int pickIdx = ChooseBestSidebarLink(candidates, entry, preferredConvId);
+                if (pickIdx < 0)
+                    return DirectSwitchResult.NeedModalFallback;
+
+                SidebarLinkCandidate chosen = candidates[pickIdx];
+                if (!TryInvokeElement(chosen.Element))
+                    return DirectSwitchResult.NeedModalFallback;
+
+                string resolvedProjId = !string.IsNullOrEmpty(entry.ProjectId)
+                    ? entry.ProjectId
+                    : (!string.IsNullOrEmpty(chosen.OwnerProjectId) ? chosen.OwnerProjectId : chosen.NewChatProjectId);
+                string resolvedConvTitle = !string.IsNullOrEmpty(chosen.Name)
+                    ? chosen.Name
+                    : (entry.ActiveConvTitle ?? entry.Query ?? string.Empty);
+
+                // Confirm SPA route transition (~10-25ms typical via zero-cost Win32 GetTitle!)
+                var sw = Stopwatch.StartNew();
+                bool checkedDocFallback = false;
+                while (sw.ElapsedMilliseconds < 185)
+                {
+                    string curWinTitle = Native.GetTitle(hwnd);
+                    if ((titleChangedSignal != null && titleChangedSignal.IsSet) ||
+                        !string.Equals(curWinTitle, oldTitle, StringComparison.Ordinal))
+                    {
+                        resolvedRoute = new ActiveRouteInfo
+                        {
+                            Hwnd = hwnd,
+                            ConversationId = chosen.ConvId ?? string.Empty,
+                            ProjectId = resolvedProjId ?? string.Empty,
+                            ConversationTitle = resolvedConvTitle,
+                            ProjectName = entry.ProjectName ?? string.Empty,
+                            WindowTitle = curWinTitle
+                        };
+                        return DirectSwitchResult.Switched;
+                    }
+
+                    // Only query Document URL if two distinct projects happen to share an identical conversation title!
+                    if (!checkedDocFallback && sw.ElapsedMilliseconds >= 55 && !string.IsNullOrEmpty(chosen.ConvId))
+                    {
+                        checkedDocFallback = true;
+                        AutomationElement docEl;
+                        string nowUrl;
+                        string nowDocName;
+                        if (TryFindMainDocument(root, out docEl, out nowUrl, out nowDocName))
+                        {
+                            string nowCid = ExtractConversationIdFromUrl(nowUrl);
+                            if (string.Equals(nowCid, chosen.ConvId, StringComparison.OrdinalIgnoreCase))
+                            {
+                                resolvedRoute = new ActiveRouteInfo
+                                {
+                                    Hwnd = hwnd,
+                                    ConversationId = nowCid,
+                                    ProjectId = ExtractProjectIdFromUrl(nowUrl),
+                                    ConversationTitle = resolvedConvTitle,
+                                    ProjectName = entry.ProjectName ?? string.Empty,
+                                    WindowTitle = Native.GetTitle(hwnd)
+                                };
+                                return DirectSwitchResult.Switched;
+                            }
+                        }
+                    }
+                    Thread.Sleep(4);
+                }
+
+                return DirectSwitchResult.NeedModalFallback;
+            }
+            catch
+            {
+                return DirectSwitchResult.NeedModalFallback;
+            }
+        }
+
+        private static int ChooseBestSidebarLink(List<SidebarLinkCandidate> list, ProjectEntry entry, string preferredConvId)
+        {
+            // Priority 1: Runtime last-visited conversation ID in this project
+            if (!string.IsNullOrEmpty(preferredConvId))
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (!string.IsNullOrEmpty(list[i].ConvId) &&
+                        string.Equals(list[i].ConvId, preferredConvId, StringComparison.OrdinalIgnoreCase))
+                        return i;
+                }
+            }
+
+            // Priority 2: Summary-bound ConversationId UUID
+            if (!string.IsNullOrEmpty(entry.ConversationId))
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (!string.IsNullOrEmpty(list[i].ConvId) &&
+                        string.Equals(list[i].ConvId, entry.ConversationId, StringComparison.OrdinalIgnoreCase))
+                        return i;
+                }
+            }
+
+            // Priority 3: First expanded conversation immediately under the project's header (?project=<ProjectId>)
+            if (!string.IsNullOrEmpty(entry.ProjectId) && string.IsNullOrEmpty(entry.ConversationId))
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (!string.IsNullOrEmpty(list[i].NewChatProjectId) &&
+                        string.Equals(list[i].NewChatProjectId, entry.ProjectId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (i + 1 < list.Count && !string.IsNullOrEmpty(list[i + 1].ConvId))
+                            return i + 1;
+                        return i; // Empty brand-new project with 0 conversations -> open project landing page
+                    }
+                }
+            }
+
+            // Priority 4: Title match against mounted /c/ conversation links
+            string targetTitle = !string.IsNullOrEmpty(entry.ActiveConvTitle) ? entry.ActiveConvTitle : entry.Query;
+            if (!string.IsNullOrEmpty(targetTitle))
+            {
+                int prefixIdx = -1;
+                int containsIdx = -1;
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (string.IsNullOrEmpty(list[i].ConvId) || string.IsNullOrEmpty(list[i].Name)) continue;
+                    if (string.Equals(list[i].Name, targetTitle, StringComparison.OrdinalIgnoreCase))
+                        return i;
+                    if (prefixIdx < 0 && list[i].Name.StartsWith(targetTitle, StringComparison.OrdinalIgnoreCase))
+                        prefixIdx = i;
+                    if (containsIdx < 0 && list[i].Name.IndexOf(targetTitle, StringComparison.OrdinalIgnoreCase) >= 0)
+                        containsIdx = i;
+                }
+                if (prefixIdx >= 0) return prefixIdx;
+                if (containsIdx >= 0 && !entry.IsProjectSearch) return containsIdx;
+            }
+
+            if (!entry.IsProjectSearch && !string.IsNullOrEmpty(entry.Label) && entry.Label.Length >= 2)
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (string.IsNullOrEmpty(list[i].ConvId) || string.IsNullOrEmpty(list[i].Name)) continue;
+                    if (string.Equals(list[i].Name, entry.Label, StringComparison.OrdinalIgnoreCase))
+                        return i;
+                }
+            }
+
+            return -1;
+        }
+
+        private static bool TryFindMainDocument(AutomationElement root, out AutomationElement bestDoc, out string bestUrl, out string bestName)
+        {
+            bestDoc = null;
+            bestUrl = string.Empty;
+            bestName = string.Empty;
+            if (root == null) return false;
+
+            AutomationElementCollection docs = SafeFindAll(root, CondDocument);
+            if (docs == null || docs.Count == 0) return false;
+
+            for (int i = 0; i < docs.Count; i++)
+            {
+                AutomationElement d = docs[i];
+                if (d == null) continue;
+                string val = GetElementValue(d);
+                if (string.IsNullOrEmpty(val)) continue;
+                if (!val.StartsWith("http://127.0.0.1:", StringComparison.OrdinalIgnoreCase) &&
+                    !val.StartsWith("http://localhost:", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                string nm = string.Empty;
+                try { nm = d.Current.Name ?? string.Empty; } catch { }
+
+                if (nm.EndsWith(" - Antigravity", StringComparison.OrdinalIgnoreCase) ||
+                    nm.Equals("Antigravity", StringComparison.OrdinalIgnoreCase))
+                {
+                    bestDoc = d;
+                    bestUrl = val;
+                    bestName = nm;
+                    return true;
+                }
+
+                if (bestDoc == null &&
+                    (val.IndexOf("/c/", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     val.IndexOf("?project=", StringComparison.OrdinalIgnoreCase) >= 0))
+                {
+                    bestDoc = d;
+                    bestUrl = val;
+                    bestName = nm;
+                }
+            }
+            return bestDoc != null;
+        }
+
+        private static string GetElementValue(AutomationElement el)
+        {
+            if (el == null) return string.Empty;
+            try
+            {
+                object vpObj;
+                if (el.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj))
+                    return ((ValuePattern)vpObj).Current.Value ?? string.Empty;
+            }
+            catch { }
+            return string.Empty;
         }
 
         private static bool TrySwitchViaUiaModal(IntPtr hwnd, AutomationElement root, ProjectEntry entry)
         {
             AutomationElement modal = SafeFindFirst(root, CondWindow);
+            bool useUnifiedConvSearch = !entry.IsProjectSearch || !string.IsNullOrEmpty(entry.ActiveConvTitle) || !string.IsNullOrEmpty(entry.ProjectName);
 
-            if (!entry.IsProjectSearch)
+            if (useUnifiedConvSearch)
             {
                 if (modal == null)
                 {
-                    // Fresh UIA button lookup (~5ms, avoids stale cached React node after workspace navigation!)
                     bool openedViaBtn = TryInvokeSearchButton(root);
                     if (openedViaBtn)
-                        modal = WaitForModal(root, 125);
+                        modal = WaitForModal(root, 140);
 
                     if (modal == null)
                     {
@@ -3209,10 +4395,9 @@ namespace AntigravitySidebar
             }
             else
             {
-                // Project search (p:项目名) -> close stale modal if any, then open Ctrl+Shift+K
                 if (modal != null)
                 {
-                    DismissModalWithEsc(hwnd, root);
+                    DismissModalCleanly(hwnd, root);
                     modal = null;
                 }
                 if (Native.GetForegroundWindow() != hwnd) { Native.ForceFocus(hwnd); Thread.Sleep(12); }
@@ -3220,44 +4405,62 @@ namespace AntigravitySidebar
                 modal = WaitForModal(root, 260);
             }
 
-            if (modal == null) return false;
+            if (modal == null)
+            {
+                // Safety net: if a chord was sent while UIA lagged, ensure no stray modal remains open
+                if (Native.GetForegroundWindow() == hwnd)
+                    Native.SendEscKey();
+                return false;
+            }
 
             // FAST PATH (0 characters typed!): check if target item is ALREADY in the pre-populated list!
             var listSw = Stopwatch.StartNew();
             AutomationElementCollection initialItems = null;
-            while (listSw.ElapsedMilliseconds < 55)
+            while (listSw.ElapsedMilliseconds < 65)
             {
                 initialItems = SafeFindAll(modal, CondListItem);
                 if (initialItems != null && initialItems.Count > 0) break;
                 Thread.Sleep(4);
             }
 
-            AutomationElement matched = FindBestMatchingItem(initialItems, entry.Query);
+            AutomationElement matched = FindBestMatchingModalItem(initialItems, entry);
             if (matched != null && TryInvokeElement(matched))
                 return true;
 
-            // FILTER PATH (for older conversations > top 15 or p: projects): set search box value directly via UIA ValuePattern!
-            bool filterApplied = TrySetSearchFilterValue(modal, entry.Query);
-            if (!filterApplied)
+            // FILTER PATH: apply best filter keyword directly via UIA ValuePattern on the real search input!
+            string filterQuery = ChooseModalFilterQuery(entry);
+            if (!string.IsNullOrEmpty(filterQuery))
             {
-                if (Native.GetForegroundWindow() != hwnd) { Native.ForceFocus(hwnd); Thread.Sleep(10); }
-                Native.SendUnicodeText(entry.Query);
-            }
+                bool filterApplied = TrySetSearchFilterValue(modal, filterQuery);
+                if (!filterApplied)
+                {
+                    if (Native.GetForegroundWindow() != hwnd) { Native.ForceFocus(hwnd); Thread.Sleep(10); }
+                    Native.SendUnicodeText(filterQuery);
+                }
 
-            Thread.Sleep(24);
-            var filterSw = Stopwatch.StartNew();
-            while (filterSw.ElapsedMilliseconds < 210)
-            {
-                var filteredItems = SafeFindAll(modal, CondListItem);
-                matched = FindBestMatchingItem(filteredItems, entry.Query);
-                if (matched != null && TryInvokeElement(matched))
-                    return true;
-                Thread.Sleep(6);
+                Thread.Sleep(24);
+                var filterSw = Stopwatch.StartNew();
+                while (filterSw.ElapsedMilliseconds < 220)
+                {
+                    var filteredItems = SafeFindAll(modal, CondListItem);
+                    matched = FindBestMatchingModalItem(filteredItems, entry);
+                    if (matched != null && TryInvokeElement(matched))
+                        return true;
+                    Thread.Sleep(6);
+                }
             }
 
             // 0 matches -> dismiss modal cleanly before returning!
-            DismissModalWithEsc(hwnd, root);
+            DismissModalCleanly(hwnd, root);
             return false;
+        }
+
+        private static string ChooseModalFilterQuery(ProjectEntry entry)
+        {
+            if (!string.IsNullOrEmpty(entry.ActiveConvTitle)) return entry.ActiveConvTitle;
+            if (!string.IsNullOrEmpty(entry.ProjectName)) return entry.ProjectName;
+            if (!string.IsNullOrEmpty(entry.Query)) return entry.Query;
+            return entry.Label ?? string.Empty;
         }
 
         private static bool TryInvokeSearchButton(AutomationElement root)
@@ -3287,7 +4490,7 @@ namespace AntigravitySidebar
                 if (SafeFindFirst(root, CondWindow) == null)
                     return;
 
-                if (!sentEscFallback && sw.ElapsedMilliseconds >= 350)
+                if (!sentEscFallback && sw.ElapsedMilliseconds >= 320)
                 {
                     sentEscFallback = true;
                     if (Native.GetForegroundWindow() != hwnd) { Native.ForceFocus(hwnd); Thread.Sleep(8); }
@@ -3297,7 +4500,7 @@ namespace AntigravitySidebar
             }
         }
 
-        private static void DismissModalWithEsc(IntPtr hwnd, AutomationElement root)
+        private static void DismissModalCleanly(IntPtr hwnd, AutomationElement root)
         {
             if (SafeFindFirst(root, CondWindow) == null) return;
             if (Native.GetForegroundWindow() != hwnd)
@@ -3313,30 +4516,46 @@ namespace AntigravitySidebar
         {
             try
             {
-                AutomationElement targetInput = null;
+                AutomationElement namedMatch = null;
+                AutomationElement textCapableMatch = null;
+                AutomationElement fallbackMatch = null;
+
                 AutomationElementCollection combos = SafeFindAll(modal, CondComboBox);
                 if (combos != null)
                 {
                     for (int i = 0; i < combos.Count; i++)
                     {
                         AutomationElement c = combos[i];
+                        if (c == null) continue;
                         object patObj;
-                        if (c.TryGetCurrentPattern(ValuePattern.Pattern, out patObj))
+                        if (!c.TryGetCurrentPattern(ValuePattern.Pattern, out patObj))
+                            continue;
+
+                        string nm = string.Empty;
+                        try { nm = c.Current.Name ?? string.Empty; } catch { }
+                        if (nm.IndexOf("搜索", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            nm.IndexOf("Search", StringComparison.OrdinalIgnoreCase) >= 0)
                         {
-                            string nm = string.Empty;
-                            try { nm = c.Current.Name ?? string.Empty; } catch { }
-                            targetInput = c;
-                            if (nm.IndexOf("Search", StringComparison.OrdinalIgnoreCase) >= 0)
-                                break;
+                            namedMatch = c;
+                            break;
                         }
+
+                        object txtPat;
+                        if (textCapableMatch == null && c.TryGetCurrentPattern(TextPattern.Pattern, out txtPat))
+                            textCapableMatch = c;
+                        else if (fallbackMatch == null)
+                            fallbackMatch = c;
                     }
                 }
 
+                AutomationElement targetInput = namedMatch ?? textCapableMatch;
                 if (targetInput == null)
                 {
                     AutomationElement ed = SafeFindFirst(modal, CondEdit);
                     if (ed != null) targetInput = ed;
                 }
+                if (targetInput == null)
+                    targetInput = fallbackMatch;
 
                 if (targetInput != null)
                 {
@@ -3352,7 +4571,34 @@ namespace AntigravitySidebar
             return false;
         }
 
-        private static AutomationElement FindBestMatchingItem(AutomationElementCollection items, string query)
+        private static AutomationElement FindBestMatchingModalItem(AutomationElementCollection items, ProjectEntry entry)
+        {
+            if (items == null || items.Count == 0 || entry == null) return null;
+
+            if (!string.IsNullOrEmpty(entry.ActiveConvTitle))
+            {
+                AutomationElement hit = FindBestMatchingItemByKeyword(items, entry.ActiveConvTitle);
+                if (hit != null) return hit;
+            }
+            if (!string.IsNullOrEmpty(entry.Query) && !string.Equals(entry.Query, entry.ActiveConvTitle, StringComparison.OrdinalIgnoreCase))
+            {
+                AutomationElement hit = FindBestMatchingItemByKeyword(items, entry.Query);
+                if (hit != null) return hit;
+            }
+            if (!string.IsNullOrEmpty(entry.ProjectName))
+            {
+                AutomationElement hit = FindBestMatchingItemByKeyword(items, entry.ProjectName);
+                if (hit != null) return hit;
+            }
+            if (!string.IsNullOrEmpty(entry.Label) && entry.Label.Length >= 2)
+            {
+                AutomationElement hit = FindBestMatchingItemByKeyword(items, entry.Label);
+                if (hit != null) return hit;
+            }
+            return null;
+        }
+
+        private static AutomationElement FindBestMatchingItemByKeyword(AutomationElementCollection items, string query)
         {
             if (items == null || items.Count == 0 || string.IsNullOrEmpty(query)) return null;
             AutomationElement startsMatch = null;
@@ -4217,6 +5463,10 @@ namespace AntigravitySidebar
         private bool _lastLoadedAutoSync = true;
         private int _lastLoadedAutoCount = 5;
         private List<ProjectEntry> _projects = new List<ProjectEntry>();
+        private ActiveRouteInfo _cachedRoute = null;
+        private int _routeProbeInFlight = 0;
+        private string _lastObservedWinTitle = string.Empty;
+        private readonly Dictionary<string, string> _lastSeenConvByProject = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
         public SidebarDaemon(EventWaitHandle toggleEvent, EventWaitHandle exitEvent, bool startHidden)
         {
@@ -4239,6 +5489,7 @@ namespace AntigravitySidebar
                     uint cPid;
                     Native.GetWindowThreadProcessId(cachedH, out cPid);
                     _agyPid = cPid;
+                    UiaProjectSwitcher.WarmUpAccessibilityAsync(cachedH);
                 }
             }
             ReloadFilesIfChanged(force: true);
@@ -4291,7 +5542,7 @@ namespace AntigravitySidebar
                     {
                         _bar.UpdateProjects(_projects);
                         if (Native.IsWindow(_hwnd))
-                            _bar.SyncActiveByWindowTitle(Native.GetTitle(_hwnd), redrawIfChanged: true);
+                            _bar.SyncActiveState(_cachedRoute, Native.GetTitle(_hwnd), redrawIfChanged: true);
                     }
                 });
             });
@@ -4419,10 +5670,13 @@ namespace AntigravitySidebar
             if (!Native.IsValidAntigravityWindow(targetHwnd)) return;
 
             _wasMinimizedFromSidebar = false;
+            IntPtr prevKnown = _hwnd;
             _hwnd = targetHwnd;
             uint gPid;
             Native.GetWindowThreadProcessId(targetHwnd, out gPid);
             _agyPid = gPid;
+            if (targetHwnd != prevKnown)
+                UiaProjectSwitcher.WarmUpAccessibilityAsync(targetHwnd);
             RefreshMouseBypassFlags(Native.GetForegroundWindow());
 
             // Always run immediate idempotent check, and debounce follow-up timers by 120ms (never permanently lock out same HWND!)
@@ -4778,38 +6032,20 @@ namespace AntigravitySidebar
                                       (Native.AutoSyncTopProjects != _lastLoadedAutoSync) ||
                                       (Native.AutoProjectCount != _lastLoadedAutoCount);
 
-            if (Native.AutoSyncTopProjects)
+            // Always monitor agyhub_summaries_proto.pb so both Auto mode AND Manual mode keep ConversationId UUID bindings live!
+            DateTime aw;
+            long alen;
+            if (Native.GetAutoProjectsFileStamp(out aw, out alen))
             {
-                DateTime aw;
-                long alen;
-                if (Native.GetAutoProjectsFileStamp(out aw, out alen))
+                if (aw != _autoProjLastWriteUtc || alen != _autoProjLastLength)
                 {
-                    if (aw != _autoProjLastWriteUtc || alen != _autoProjLastLength)
-                    {
-                        _autoProjLastWriteUtc = aw;
-                        _autoProjLastLength = alen;
-                        needReloadProjects = true;
-                    }
-                }
-                else
-                {
-                    // Proto file missing -> check fallback projects.txt timestamp
-                    try
-                    {
-                        if (File.Exists(Native.ProjectsFile))
-                        {
-                            DateTime pw = File.GetLastWriteTimeUtc(Native.ProjectsFile);
-                            if (pw != _projectsLastWriteUtc)
-                            {
-                                _projectsLastWriteUtc = pw;
-                                needReloadProjects = true;
-                            }
-                        }
-                    }
-                    catch { }
+                    _autoProjLastWriteUtc = aw;
+                    _autoProjLastLength = alen;
+                    needReloadProjects = true;
                 }
             }
-            else
+
+            if (!Native.AutoSyncTopProjects || !File.Exists(Native.AntigravitySummariesProtoFile))
             {
                 try
                 {
@@ -4831,10 +6067,16 @@ namespace AntigravitySidebar
             _lastLoadedAutoSync = Native.AutoSyncTopProjects;
             _lastLoadedAutoCount = Native.AutoProjectCount;
             List<ProjectEntry> nextProjects = Native.LoadEffectiveProjects();
-            if (force || !Native.AreProjectListsEqual(_projects, nextProjects))
+            bool visuallyDifferent = !Native.AreProjectListsEqual(_projects, nextProjects);
+            if (force || visuallyDifferent)
             {
                 _projects = nextProjects;
                 return true;
+            }
+            if (!Native.AreProjectListsRoutingEqual(_projects, nextProjects))
+            {
+                // Silently refresh background ConversationId / ProjectId bindings without wasting a GDI+ layered redraw!
+                _projects = nextProjects;
             }
             return false;
         }
@@ -5242,13 +6484,22 @@ namespace AntigravitySidebar
                 targetX = _mi.rcWork.Right - _margin - actualW + _bR;
                 int visTop = targetY + _bT;
 
+                // Pre-warm Chromium Web Accessibility Tree in background right as sidebar prepares to glide in!
+                UiaProjectSwitcher.WarmUpAccessibilityAsync(_hwnd);
+
                 // Prepare warm _bar inside the adaptive settle window (on warm re-open, _bar is ALREADY rendered -> <1ms!)
                 var settleSw = Stopwatch.StartNew();
                 EnsureBarReady(_scale, light, projChanged);
                 if (_bar != null)
                 {
                     _bar.SetPinned(false);
-                    _bar.SyncActiveByWindowTitle(Native.GetTitle(_hwnd), redrawIfChanged: true);
+                    string initTitle = Native.GetTitle(_hwnd);
+                    _lastObservedWinTitle = initTitle;
+                    ActiveRouteInfo initRoute = (_cachedRoute != null && _cachedRoute.Hwnd == _hwnd &&
+                                                 string.Equals(_cachedRoute.WindowTitle, initTitle, StringComparison.Ordinal))
+                        ? _cachedRoute
+                        : null;
+                    _bar.SyncActiveState(initRoute, initTitle, redrawIfChanged: true);
                     _bar.ShowAt(startX + _bL, visTop, visibleW, zOrder);
                 }
 
@@ -5339,6 +6590,7 @@ namespace AntigravitySidebar
                 _openWatch.Restart();
                 InstallHooks();
                 _watchTimer.Start();
+                RefreshActiveRouteAsync(_hwnd);
 
                 if (isColdLaunch)
                 {
@@ -5353,8 +6605,7 @@ namespace AntigravitySidebar
                                 Native.ForceFocus(coldHwnd);
                                 if (IsFocusInsideSidebarFamily(Native.GetForegroundWindow()))
                                     _hasAcquiredFocusSinceOpen = true;
-                                if (_bar != null && !_bar.IsDisposed && _bar.Visible)
-                                    _bar.SyncActiveByWindowTitle(Native.GetTitle(coldHwnd), redrawIfChanged: true);
+                                RefreshActiveRouteAsync(coldHwnd);
                             }
                         });
                     });
@@ -5570,8 +6821,11 @@ namespace AntigravitySidebar
                     }
                     else if (!_isBusy && !_isSwitchingProject && _bar != null && !_bar.IsDisposed && _bar.Visible)
                     {
-                        // Zero-polling live active-pill sync when user navigates inside Antigravity!
-                        _bar.SyncActiveByWindowTitle(Native.GetTitle(_hwnd), redrawIfChanged: true);
+                        // Instant 0ms title feedback + async untruncated UIA route UUID sync!
+                        string curTitle = Native.GetTitle(_hwnd);
+                        _lastObservedWinTitle = curTitle;
+                        _bar.SyncActiveState(null, curTitle, redrawIfChanged: true);
+                        RefreshActiveRouteAsync(_hwnd);
                     }
                 }
                 return;
@@ -5598,12 +6852,92 @@ namespace AntigravitySidebar
             }
         }
 
+        private string GetPreferredConvIdForEntry(ProjectEntry entry)
+        {
+            if (entry == null) return string.Empty;
+            if (entry.IsProjectGroup && !string.IsNullOrEmpty(entry.ProjectId))
+            {
+                lock (_lastSeenConvByProject)
+                {
+                    string remembered;
+                    if (_lastSeenConvByProject.TryGetValue(entry.ProjectId, out remembered) && !string.IsNullOrEmpty(remembered))
+                        return remembered;
+                }
+            }
+            return entry.ConversationId ?? string.Empty;
+        }
+
+        private void RecordAndSyncActiveRoute(ActiveRouteInfo route, bool redrawBar)
+        {
+            if (route != null)
+            {
+                _cachedRoute = route;
+                if (!string.IsNullOrEmpty(route.ProjectId) && !string.IsNullOrEmpty(route.ConversationId))
+                {
+                    lock (_lastSeenConvByProject)
+                    {
+                        _lastSeenConvByProject[route.ProjectId] = route.ConversationId;
+                    }
+                }
+            }
+            if (redrawBar && _bar != null && !_bar.IsDisposed && _bar.Visible && Native.IsWindow(_hwnd))
+            {
+                _bar.SyncActiveState(_cachedRoute, Native.GetTitle(_hwnd), redrawIfChanged: true);
+            }
+        }
+
+        private void RefreshActiveRouteAsync(IntPtr targetHwnd)
+        {
+            if (targetHwnd == IntPtr.Zero || !Native.IsWindow(targetHwnd)) return;
+            if (Interlocked.CompareExchange(ref _routeProbeInFlight, 1, 0) != 0) return;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                ActiveRouteInfo info = null;
+                try
+                {
+                    info = UiaProjectSwitcher.QueryActiveRoute(targetHwnd);
+                }
+                catch { }
+                finally
+                {
+                    Interlocked.Exchange(ref _routeProbeInFlight, 0);
+                }
+                if (info != null)
+                {
+                    SafeBeginInvoke(() =>
+                    {
+                        if (!_disposed && targetHwnd == _hwnd && !_isSwitchingProject)
+                        {
+                            _lastObservedWinTitle = info.WindowTitle ?? string.Empty;
+                            RecordAndSyncActiveRoute(info, redrawBar: _sidebarOpen);
+                        }
+                    });
+                }
+            });
+        }
+
         private void OnProjectClicked(ProjectEntry entry)
         {
             if (!_sidebarOpen || _isBusy || !Native.IsWindow(_hwnd) || entry == null) return;
 
-            // Latest-click-wins coalescing: if a switch is already running behind the frozen curtain,
-            // update the queued target immediately (pill already turned blue in 0ms!) without lifting the curtain!
+            // Refresh any newly written agyhub_summaries_proto.pb UUIDs immediately (<0.5ms when unchanged)
+            bool listChanged = ReloadFilesIfChanged(force: false);
+            if (listChanged && _bar != null && !_bar.IsDisposed)
+                _bar.UpdateProjects(_projects);
+            for (int i = 0; i < _projects.Count; i++)
+            {
+                if ((!string.IsNullOrEmpty(entry.ProjectId) &&
+                     string.Equals(_projects[i].ProjectId, entry.ProjectId, StringComparison.OrdinalIgnoreCase)) ||
+                    string.Equals(_projects[i].Label, entry.Label, StringComparison.OrdinalIgnoreCase))
+                {
+                    entry = _projects[i];
+                    if (listChanged && _bar != null && !_bar.IsDisposed)
+                        _bar.SyncActiveState(new ActiveRouteInfo { ProjectId = entry.ProjectId, ConversationId = entry.ConversationId, ProjectName = entry.ProjectName, ConversationTitle = entry.ActiveConvTitle }, string.Empty, redrawIfChanged: true);
+                    break;
+                }
+            }
+
+            // Latest-click-wins coalescing: if a switch is already running, atomically replace queued target!
             if (_isSwitchingProject)
             {
                 Interlocked.Exchange(ref _pendingSwitchEntry, entry);
@@ -5611,7 +6945,12 @@ namespace AntigravitySidebar
             }
 
             string oldTitle = Native.GetTitle(_hwnd);
-            if (UiaProjectSwitcher.IsAlreadyActiveTitle(oldTitle, entry))
+            ActiveRouteInfo snapshotRoute = (_cachedRoute != null && _cachedRoute.Hwnd == _hwnd &&
+                                             string.Equals(_cachedRoute.WindowTitle, oldTitle, StringComparison.Ordinal))
+                ? _cachedRoute
+                : null;
+            string initialPrefCid = GetPreferredConvIdForEntry(entry);
+            if (UiaProjectSwitcher.IsAlreadyActive(snapshotRoute, oldTitle, entry, initialPrefCid))
             {
                 return;
             }
@@ -5623,45 +6962,72 @@ namespace AntigravitySidebar
             Interlocked.Exchange(ref _pendingSwitchEntry, null);
 
             bool isLight = (_bar != null) ? _bar.IsLight : Native.IsWindowsLightTheme();
-
-            // Hardware-synchronized 32-bit opaque layered freeze + DwmFlush BEFORE any UIA / modal action begins!
-            try
-            {
-                Native.RECT vis = Native.GetVisibleRect(_hwnd);
-                int overlapSub = (_bar != null) ? Math.Max(0, _bar.OverlapPx - 2) : 0;
-                int cy = vis.Top + overlapSub;
-                int cw = vis.Right - vis.Left;
-                int ch = Math.Max(40, vis.Bottom - cy);
-                if (_curtain == null || _curtain.IsDisposed) _curtain = new SwitchCurtainForm();
-                _curtain.FreezeRegion(new Rectangle(vis.Left, cy, cw, ch));
-                EnsureBarAboveAntigravity();
-            }
-            catch { }
-
             IntPtr targetHwnd = _hwnd;
             ProjectEntry firstTarget = entry;
+            int curtainFrozenFlag = 0;
+
+            // On-demand ULW_OPAQUE curtain: ONLY raised if Tier-1 direct React-Router SPA link navigation needs Tier-2 modal fallback!
+            Action ensureCurtainFrozen = () =>
+            {
+                if (Interlocked.CompareExchange(ref curtainFrozenFlag, 1, 0) != 0)
+                    return;
+                if (_disposed || !_sidebarOpen || !Native.IsWindow(targetHwnd))
+                    return;
+                using (var frozenGate = new ManualResetEventSlim(false))
+                {
+                    SafeBeginInvoke(() =>
+                    {
+                        try
+                        {
+                            if (!_disposed && _sidebarOpen && Native.IsWindow(targetHwnd))
+                            {
+                                Native.RECT vis = Native.GetVisibleRect(targetHwnd);
+                                int overlapSub = (_bar != null) ? Math.Max(0, _bar.OverlapPx - 2) : 0;
+                                int cy = vis.Top + overlapSub;
+                                int cw = vis.Right - vis.Left;
+                                int ch = Math.Max(40, vis.Bottom - cy);
+                                if (_curtain == null || _curtain.IsDisposed) _curtain = new SwitchCurtainForm();
+                                _curtain.FreezeRegion(new Rectangle(vis.Left, cy, cw, ch));
+                                EnsureBarAboveAntigravity();
+                            }
+                        }
+                        catch { }
+                        finally
+                        {
+                            frozenGate.Set();
+                        }
+                    });
+                    frozenGate.Wait(250);
+                }
+            };
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
+                ActiveRouteInfo finalRoute = null;
                 try
                 {
                     ProjectEntry current = firstTarget;
                     while (current != null && !_disposed && _sidebarOpen && Native.IsWindow(targetHwnd))
                     {
                         string curOldTitle = Native.GetTitle(targetHwnd);
-                        if (!UiaProjectSwitcher.IsAlreadyActiveTitle(curOldTitle, current))
+                        string prefCid = GetPreferredConvIdForEntry(current);
+                        _oldTitleBeforeSwitch = curOldTitle;
+                        _titleChangedSignal.Reset();
+                        _expectingTitleChange = true;
+                        try
                         {
-                            _oldTitleBeforeSwitch = curOldTitle;
-                            _titleChangedSignal.Reset();
-                            _expectingTitleChange = true;
-                            try
-                            {
-                                UiaProjectSwitcher.ExecuteSeamlessSwitch(targetHwnd, current, curOldTitle, isLight, _titleChangedSignal);
-                            }
-                            finally
-                            {
-                                _expectingTitleChange = false;
-                            }
+                            finalRoute = UiaProjectSwitcher.ExecuteSeamlessSwitch(
+                                targetHwnd,
+                                current,
+                                prefCid,
+                                curOldTitle,
+                                isLight,
+                                _titleChangedSignal,
+                                ensureCurtainFrozen);
+                        }
+                        finally
+                        {
+                            _expectingTitleChange = false;
                         }
                         current = Interlocked.Exchange(ref _pendingSwitchEntry, null);
                     }
@@ -5673,10 +7039,17 @@ namespace AntigravitySidebar
                     {
                         try
                         {
-                            if (_curtain != null && !_curtain.IsDisposed)
+                            if (Volatile.Read(ref curtainFrozenFlag) != 0 && _curtain != null && !_curtain.IsDisposed)
                                 _curtain.InstantHide();
-                            if (_bar != null && !_bar.IsDisposed && _bar.Visible && Native.IsWindow(_hwnd))
-                                _bar.SyncActiveByWindowTitle(Native.GetTitle(_hwnd), redrawIfChanged: true);
+                            if (finalRoute != null)
+                            {
+                                _lastObservedWinTitle = finalRoute.WindowTitle ?? string.Empty;
+                                RecordAndSyncActiveRoute(finalRoute, redrawBar: true);
+                            }
+                            else if (_bar != null && !_bar.IsDisposed && _bar.Visible && Native.IsWindow(_hwnd))
+                            {
+                                _bar.SyncActiveState(_cachedRoute, Native.GetTitle(_hwnd), redrawIfChanged: true);
+                            }
                             EnsureBarAboveAntigravity();
                             if (_sidebarOpen && Native.IsWindow(_hwnd) && (!_isPinned || IsCursorNearSidebar()))
                                 Native.ForceFocus(_hwnd);
@@ -5867,7 +7240,7 @@ namespace AntigravitySidebar
             {
                 _bar.UpdateProjects(_projects);
                 if (Native.IsWindow(_hwnd))
-                    _bar.SyncActiveByWindowTitle(Native.GetTitle(_hwnd), redrawIfChanged: true);
+                    _bar.SyncActiveState(_cachedRoute, Native.GetTitle(_hwnd), redrawIfChanged: true);
             }
             return null;
         }
@@ -5909,7 +7282,7 @@ namespace AntigravitySidebar
                 {
                     _bar.UpdateProjects(_projects);
                     if (Native.IsWindow(_hwnd))
-                        _bar.SyncActiveByWindowTitle(Native.GetTitle(_hwnd), redrawIfChanged: true);
+                        _bar.SyncActiveState(_cachedRoute, Native.GetTitle(_hwnd), redrawIfChanged: true);
                 }
             };
             _barContextMenu.Items.Add(miRefresh);
@@ -6055,7 +7428,14 @@ namespace AntigravitySidebar
                 {
                     if (ReloadFilesIfChanged(force: false))
                         _bar.UpdateProjects(_projects);
-                    _bar.SyncActiveByWindowTitle(Native.GetTitle(_hwnd), redrawIfChanged: true);
+                    string curWinTitle = Native.GetTitle(_hwnd);
+                    if (_cachedRoute == null || _cachedRoute.Hwnd != _hwnd ||
+                        !string.Equals(curWinTitle, _lastObservedWinTitle, StringComparison.Ordinal))
+                    {
+                        _lastObservedWinTitle = curWinTitle;
+                        RefreshActiveRouteAsync(_hwnd);
+                    }
+                    _bar.SyncActiveState(_cachedRoute, curWinTitle, redrawIfChanged: true);
                 }
             }
 
