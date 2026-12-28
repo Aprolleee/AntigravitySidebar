@@ -146,6 +146,16 @@ if ($mainH -ne [IntPtr]::Zero) {
         Start-Sleep -Milliseconds 200
         Assert-Check ([SidebarVerifier]::IsZoomed($mainH)) "IgnoreWhenDesktopForeground" "Maximized desktop stayed maximized on toggle"
     }
+
+    $wsJsonPath = Join-Path $env:APPDATA "Antigravity\window_state.json"
+    if ((Test-Path $wsJsonPath) -and [SidebarVerifier]::IsZoomed($mainH)) {
+        $wsBytes = [IO.File]::ReadAllBytes($wsJsonPath)
+        $hasBom = ($wsBytes.Length -ge 3 -and $wsBytes[0] -eq 0xEF -and $wsBytes[1] -eq 0xBB -and $wsBytes[2] -eq 0xBF)
+        $wsRaw = [Text.Encoding]::UTF8.GetString($wsBytes)
+        $wMatch = [Text.RegularExpressions.Regex]::Match($wsRaw, '"width"\s*:\s*(\d+)')
+        $wsWidth = if ($wMatch.Success) { [int]$wMatch.Groups[1].Value } else { 0 }
+        Assert-Check ((-not $hasBom) -and ($wsWidth -ge 760) -and ($wsWidth -lt 1500)) "WindowStateJsonHealedFromSidebar" ("width={0} DIP HasBom={1}" -f $wsWidth, $hasBom)
+    }
 }
 
 # 4. Optional Destructive Cold-Start Zero-Flash Check (run ONLY from external terminal when not actively chatting in Desktop Antigravity!)
