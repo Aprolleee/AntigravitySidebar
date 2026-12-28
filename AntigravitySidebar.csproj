@@ -42,9 +42,6 @@
     <Reference Include="System.Core" />
     <Reference Include="System.Drawing" />
     <Reference Include="System.Windows.Forms" />
-    <Reference Include="UIAutomationClient" />
-    <Reference Include="UIAutomationTypes" />
-    <Reference Include="WindowsBase" />
   </ItemGroup>
   <ItemGroup>
     <Compile Include="AntigravitySidebar.cs" />
@@ -56,6 +53,7 @@
     <None Include="AGENTS.md" />
     <None Include="scripts\build.ps1" />
     <None Include="tests\verify_stability.ps1" />
+    <None Include="tests\benchmark_latency.ps1" />
   </ItemGroup>
   <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
 </Project>

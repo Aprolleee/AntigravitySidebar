@@ -5,12 +5,13 @@ using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
+using System.Globalization;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
-using System.Windows.Automation;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
@@ -62,19 +63,22 @@ namespace AntigravitySidebar
         private const string WATCHER_MUTEX_NAME = @"Local\AntigravitySidebarDaemonMutex_v6";
         private const string TOGGLE_EVENT_NAME = @"Local\AntigravitySidebarToggleEvent_v6";
         private const string EXIT_EVENT_NAME = @"Local\AntigravitySidebarExitEvent_v6";
+        private const string PERF_EVENT_NAME = @"Local\AntigravitySidebarPerfEvent_v6";
 
         // Ultra-fast entry point: ONLY touches mscorlib (ZERO WinForms / System.Drawing load on F11 trigger!)
-        // When warm standby daemon is running, F11 signals the event and exits in ~25ms instead of ~150ms!
+        // When warm standby daemon is running, F11 signals the event and exits in ~25ms (or <5ms via native forwarder)!
         [STAThread]
         private static void Main(string[] args)
         {
             bool wantExit = false;
             bool wantStandby = false;
+            bool wantDumpPerf = false;
             if (args != null && args.Length > 0)
             {
                 string a0 = args[0];
                 wantExit = a0.Equals("--exit", StringComparison.OrdinalIgnoreCase) || a0.Equals("-exit", StringComparison.OrdinalIgnoreCase);
                 wantStandby = a0.Equals("--standby", StringComparison.OrdinalIgnoreCase) || a0.Equals("-standby", StringComparison.OrdinalIgnoreCase);
+                wantDumpPerf = a0.Equals("--dump-perf", StringComparison.OrdinalIgnoreCase) || a0.Equals("-dump-perf", StringComparison.OrdinalIgnoreCase);
             }
 
             if (wantExit)
@@ -84,6 +88,17 @@ namespace AntigravitySidebar
                 {
                     exitEv.Set();
                     exitEv.Dispose();
+                }
+                return;
+            }
+
+            if (wantDumpPerf)
+            {
+                EventWaitHandle perfEv;
+                if (EventWaitHandle.TryOpenExisting(PERF_EVENT_NAME, out perfEv))
+                {
+                    perfEv.Set();
+                    perfEv.Dispose();
                 }
                 return;
             }
@@ -125,7 +140,8 @@ namespace AntigravitySidebar
 
                 using (var toggleEvent = new EventWaitHandle(false, EventResetMode.AutoReset, TOGGLE_EVENT_NAME))
                 using (var exitEvent = new EventWaitHandle(false, EventResetMode.ManualReset, EXIT_EVENT_NAME))
-                using (var daemon = new SidebarDaemon(toggleEvent, exitEvent, startHidden))
+                using (var perfEvent = new EventWaitHandle(false, EventResetMode.AutoReset, PERF_EVENT_NAME))
+                using (var daemon = new SidebarDaemon(toggleEvent, exitEvent, perfEvent, startHidden))
                 {
                     daemon.Run();
                 }
@@ -218,6 +234,7 @@ namespace AntigravitySidebar
         {
             public long LastHwnd;
             public long PrevFg;
+            public long MinSidebarHwnd;
             public bool HasPlacement;
             public bool WasMaximized;
             public RECT NormalRect;
@@ -226,6 +243,7 @@ namespace AntigravitySidebar
         }
 
         internal delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+        internal delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
         internal delegate void WinEventDelegate(IntPtr hWinEventHook, uint eventType, IntPtr hwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime);
         internal delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
 
@@ -252,8 +270,75 @@ namespace AntigravitySidebar
             public uint bmiColors;
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct WIN32_FILE_ATTRIBUTE_DATA
+        {
+            public uint dwFileAttributes;
+            public uint ftCreationTimeLow;
+            public uint ftCreationTimeHigh;
+            public uint ftLastAccessTimeLow;
+            public uint ftLastAccessTimeHigh;
+            public uint ftLastWriteTimeLow;
+            public uint ftLastWriteTimeHigh;
+            public uint nFileSizeHigh;
+            public uint nFileSizeLow;
+        }
+
+        internal static class PerfTelemetry
+        {
+            public static long LastOpenCommitTicks;
+            public static long LastOpenFocusReadyTicks;
+            public static long LastSwitchDispatchTicks;
+            public static int LastSwitchTier; // 0=HotPreIndexedCOM, 1=ScopedCOMRefresh, 2=ModalFallback
+            public static long LastFocusLostReactionTicks;
+            public static long LastBarRenderTicks;
+            public static long LastProtoScanTicks;
+            public static long LastDesktopColdShieldTicks;
+            public static long LastSidebarColdLaunchTicks;
+            public static int LastColdProbeBranch;
+            public static long OpenCount;
+            public static long HotParkedOpenCount;
+            public static long SwitchCount;
+            public static long BarRenderCount;
+            public static long ProtoScanCount;
+
+            public static double TicksToUs(long ticks)
+            {
+                return ticks > 0 ? (ticks * 1000000.0 / Stopwatch.Frequency) : 0.0;
+            }
+
+            public static void DumpToTempFile()
+            {
+                try
+                {
+                    string outPath = Path.Combine(Path.GetTempPath(), "AntigravitySidebar_perf.ini");
+                    var sb = new StringBuilder(512);
+                    sb.AppendLine("TimestampUtc=" + DateTime.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+                    sb.AppendLine("StopwatchFreq=" + Stopwatch.Frequency);
+                    sb.AppendLine("LastOpenCommitUs=" + TicksToUs(Interlocked.Read(ref LastOpenCommitTicks)).ToString("F2", CultureInfo.InvariantCulture));
+                    sb.AppendLine("LastOpenFocusReadyUs=" + TicksToUs(Interlocked.Read(ref LastOpenFocusReadyTicks)).ToString("F2", CultureInfo.InvariantCulture));
+                    sb.AppendLine("LastSwitchDispatchUs=" + TicksToUs(Interlocked.Read(ref LastSwitchDispatchTicks)).ToString("F2", CultureInfo.InvariantCulture));
+                    sb.AppendLine("LastSwitchTier=" + Volatile.Read(ref LastSwitchTier));
+                    sb.AppendLine("LastFocusLostReactionUs=" + TicksToUs(Interlocked.Read(ref LastFocusLostReactionTicks)).ToString("F2", CultureInfo.InvariantCulture));
+                    sb.AppendLine("LastBarRenderUs=" + TicksToUs(Interlocked.Read(ref LastBarRenderTicks)).ToString("F2", CultureInfo.InvariantCulture));
+                    sb.AppendLine("LastProtoScanUs=" + TicksToUs(Interlocked.Read(ref LastProtoScanTicks)).ToString("F2", CultureInfo.InvariantCulture));
+                    sb.AppendLine("LastDesktopColdShieldMs=" + (TicksToUs(Interlocked.Read(ref LastDesktopColdShieldTicks)) / 1000.0).ToString("F2", CultureInfo.InvariantCulture));
+                    sb.AppendLine("LastSidebarColdLaunchMs=" + (TicksToUs(Interlocked.Read(ref LastSidebarColdLaunchTicks)) / 1000.0).ToString("F2", CultureInfo.InvariantCulture));
+                    sb.AppendLine("LastColdProbeBranch=" + Volatile.Read(ref LastColdProbeBranch));
+                    sb.AppendLine("OpenCount=" + Interlocked.Read(ref OpenCount));
+                    sb.AppendLine("HotParkedOpenCount=" + Interlocked.Read(ref HotParkedOpenCount));
+                    sb.AppendLine("SwitchCount=" + Interlocked.Read(ref SwitchCount));
+                    sb.AppendLine("BarRenderCount=" + Interlocked.Read(ref BarRenderCount));
+                    sb.AppendLine("ProtoScanCount=" + Interlocked.Read(ref ProtoScanCount));
+                    File.WriteAllText(outPath, sb.ToString(), Encoding.ASCII);
+                }
+                catch { }
+            }
+        }
+
         [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
         [DllImport("user32.dll", CharSet = CharSet.Unicode)] internal static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] internal static extern IntPtr FindWindowEx(IntPtr hwndParent, IntPtr hwndChildAfter, string lpszClass, string lpszWindow);
         [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
         [DllImport("user32.dll")] internal static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
         [DllImport("user32.dll")] internal static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
@@ -279,6 +364,7 @@ namespace AntigravitySidebar
         [DllImport("gdi32.dll")] internal static extern IntPtr SelectObject(IntPtr hDC, IntPtr hObject);
         [DllImport("gdi32.dll")] internal static extern bool DeleteObject(IntPtr hObject);
         [DllImport("gdi32.dll")] internal static extern bool BitBlt(IntPtr hdcDest, int xDest, int yDest, int width, int height, IntPtr hdcSrc, int xSrc, int ySrc, int rop);
+        [DllImport("gdi32.dll")] internal static extern bool GdiFlush();
         [DllImport("user32.dll")] internal static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
         [DllImport("dwmapi.dll")] internal static extern int DwmFlush();
         [DllImport("user32.dll")] internal static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
@@ -293,11 +379,19 @@ namespace AntigravitySidebar
         [DllImport("user32.dll", SetLastError = true)] internal static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
         [DllImport("user32.dll", SetLastError = true)] internal static extern bool UnregisterHotKey(IntPtr hWnd, int id);
         [DllImport("user32.dll", SetLastError = true)] internal static extern IntPtr SetWindowsHookEx(int idHook, LowLevelMouseProc lpfn, IntPtr hMod, uint dwThreadId);
+        [DllImport("user32.dll", SetLastError = true, EntryPoint = "SetWindowsHookExW")] internal static extern IntPtr SetWindowsHookExPtr(int idHook, IntPtr lpfn, IntPtr hMod, uint dwThreadId);
         [DllImport("user32.dll", SetLastError = true)] internal static extern bool UnhookWindowsHookEx(IntPtr hhk);
         [DllImport("user32.dll")] internal static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll")] internal static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll")] internal static extern bool PostThreadMessage(uint idThread, int msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")] internal static extern IntPtr GetShellWindow();
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] internal static extern IntPtr GetModuleHandle(string lpModuleName);
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)] internal static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
+        [DllImport("kernel32.dll", SetLastError = true)] internal static extern IntPtr VirtualAlloc(IntPtr lpAddress, UIntPtr dwSize, uint flAllocationType, uint flProtect);
+        [DllImport("kernel32.dll", SetLastError = true)] internal static extern bool VirtualProtect(IntPtr lpAddress, UIntPtr dwSize, uint flNewProtect, out uint lpflOldProtect);
+        [DllImport("kernel32.dll", SetLastError = true)] internal static extern bool VirtualFree(IntPtr lpAddress, UIntPtr dwSize, uint dwFreeType);
+        [DllImport("kernel32.dll", EntryPoint = "RtlMoveMemory")] internal static extern void CopyMemory(IntPtr dest, IntPtr src, UIntPtr count);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool GetFileAttributesEx(string lpFileName, int fInfoLevelId, out WIN32_FILE_ATTRIBUTE_DATA fileData);
         [DllImport("user32.dll")] internal static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
         [DllImport("user32.dll")] internal static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] internal static extern bool SetForegroundWindow(IntPtr hWnd);
@@ -309,6 +403,12 @@ namespace AntigravitySidebar
         [DllImport("kernel32.dll")] internal static extern uint GetCurrentThreadId();
         [DllImport("kernel32.dll")] private static extern IntPtr GetCurrentProcess();
         [DllImport("kernel32.dll")] private static extern bool SetProcessWorkingSetSize(IntPtr hProcess, IntPtr dwMinimumWorkingSetSize, IntPtr dwMaximumWorkingSetSize);
+        [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)] private static extern bool QueryFullProcessImageName(IntPtr hProcess, uint dwFlags, StringBuilder lpExeName, ref int lpdwSize);
+        [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr hObject);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool MoveFileEx(string lpExistingFileName, string lpNewFileName, uint dwFlags);
+        private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+        [DllImport("user32.dll")] private static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
         [DllImport("user32.dll")] internal static extern bool GetCursorPos(out POINT lpPoint);
         [DllImport("user32.dll")] internal static extern IntPtr MonitorFromPoint(POINT pt, uint dwFlags);
         [DllImport("user32.dll")] internal static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
@@ -345,6 +445,7 @@ namespace AntigravitySidebar
 
         internal const int GWL_STYLE = -16;
         internal const int GWL_EXSTYLE = -20;
+        internal const int WS_CHILD = 0x40000000;
         internal const int WS_MAXIMIZEBOX = 0x00010000;
         internal const int WS_MINIMIZEBOX = 0x00020000;
         internal const int WS_THICKFRAME = 0x00040000;
@@ -363,7 +464,9 @@ namespace AntigravitySidebar
         internal const int WM_QUIT = 0x0012;
         internal const int WM_HOTKEY = 0x0312;
         internal const int WM_APP_TOGGLE = 0x8001;
+        internal const int WM_APP_PRESTAGE = 0x8002;
         internal const int WH_MOUSE_LL = 14;
+        internal const int WM_LBUTTONDOWN = 0x0201;
         internal const int WM_XBUTTONDOWN = 0x020B;
         internal const int WM_XBUTTONUP = 0x020C;
         internal const uint MOD_ALT = 0x0001;
@@ -376,15 +479,20 @@ namespace AntigravitySidebar
         internal const uint GW_OWNER = 4;
         internal const uint GA_ROOTOWNER = 3;
         internal const uint WINEVENT_OUTOFCONTEXT = 0x0000;
+        internal const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
         internal const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
         internal const uint EVENT_SYSTEM_CAPTURESTART = 0x0008;
         internal const uint EVENT_SYSTEM_MINIMIZEEND = 0x0017;
         internal const uint EVENT_OBJECT_CREATE = 0x8000;
+        internal const uint EVENT_OBJECT_DESTROY = 0x8001;
         internal const uint EVENT_OBJECT_SHOW = 0x8002;
+        internal const uint EVENT_OBJECT_HIDE = 0x8003;
         internal const uint EVENT_OBJECT_LOCATIONCHANGE = 0x800B;
         internal const uint EVENT_OBJECT_NAMECHANGE = 0x800C;
         internal const int OBJID_WINDOW = 0;
         internal const uint MONITOR_DEFAULTTONEAREST = 2;
+        private const uint MOVEFILE_REPLACE_EXISTING = 0x00000001;
+        private const uint MOVEFILE_WRITE_THROUGH = 0x00000008;
 
         internal const int DWMWA_NCRENDERING_POLICY = 2;
         internal const int DWMNCRP_DISABLED = 1;
@@ -393,6 +501,7 @@ namespace AntigravitySidebar
         internal const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
         internal const int DWMWCP_ROUND = 2;
         internal const int DWMWA_BORDER_COLOR = 34;
+        internal const int DWMWA_COLOR_NONE = unchecked((int)0xFFFFFFFE);
         internal const int DWMWA_COLOR_DEFAULT = unchecked((int)0xFFFFFFFF);
         internal const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
 
@@ -469,6 +578,37 @@ namespace AntigravitySidebar
                 DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref val, sizeof(int));
             }
             catch { }
+        }
+
+        internal static void SuppressWindowBorder(IntPtr hwnd)
+        {
+            try
+            {
+                int val = DWMWA_COLOR_NONE;
+                DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, ref val, sizeof(int));
+            }
+            catch { }
+        }
+
+        internal static void SafeUncloakAndRestoreWindow(IntPtr hwnd, bool stripLayered, bool restoreDwmTransitions)
+        {
+            if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return;
+            try { SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA); } catch { }
+            if (stripLayered)
+            {
+                try
+                {
+                    int ex = GetWindowLong(hwnd, GWL_EXSTYLE);
+                    if ((ex & WS_EX_LAYERED) != 0)
+                        SetWindowLong(hwnd, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
+                }
+                catch { }
+            }
+            if (restoreDwmTransitions)
+            {
+                SetWindowBorderColor(hwnd, null);
+                SetDwmTransitionsDisabled(hwnd, false);
+            }
         }
 
         internal static void DisableDwmNcRendering(IntPtr hwnd)
@@ -761,8 +901,23 @@ namespace AntigravitySidebar
 
         private static readonly object ProjectMetaCacheLock = new object();
         private static Dictionary<string, string> CachedProjectNamesById = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        private static DateTime CachedProjectsDirWriteUtc = DateTime.MinValue;
+        private static long CachedProjectsDirWriteTicks = -1;
         private static int CachedProjectsFileCount = -1;
+        private static readonly char[] UriQueryOrHashChars = new char[] { '?', '#' };
+        private static readonly char[] UriSlashChars = new char[] { '/', '\\' };
+
+        internal static bool TryGetFastFileStamp(string path, out long writeTicks, out long length)
+        {
+            writeTicks = 0;
+            length = -1;
+            if (string.IsNullOrEmpty(path)) return false;
+            WIN32_FILE_ATTRIBUTE_DATA fad;
+            if (!GetFileAttributesEx(path, 0, out fad))
+                return false;
+            writeTicks = ((long)fad.ftLastWriteTimeHigh << 32) | (uint)fad.ftLastWriteTimeLow;
+            length = ((long)fad.nFileSizeHigh << 32) | (uint)fad.nFileSizeLow;
+            return true;
+        }
 
         private static Dictionary<string, string> GetProjectNamesById()
         {
@@ -770,12 +925,17 @@ namespace AntigravitySidebar
             {
                 try
                 {
-                    if (!Directory.Exists(AntigravityProjectsConfigDir))
+                    long dirTicks;
+                    long dummyLen;
+                    if (!TryGetFastFileStamp(AntigravityProjectsConfigDir, out dirTicks, out dummyLen))
                         return CachedProjectNamesById;
 
-                    DateTime dirWrite = Directory.GetLastWriteTimeUtc(AntigravityProjectsConfigDir);
+                    // Fast zero-allocation directory timestamp hit: avoids Directory.GetFiles kernel enumeration when unchanged!
+                    if (dirTicks == CachedProjectsDirWriteTicks && CachedProjectsFileCount >= 0 && CachedProjectNamesById.Count > 0)
+                        return CachedProjectNamesById;
+
                     string[] files = Directory.GetFiles(AntigravityProjectsConfigDir, "*.json");
-                    if (CachedProjectsFileCount == files.Length && dirWrite == CachedProjectsDirWriteUtc && CachedProjectNamesById.Count > 0)
+                    if (CachedProjectsFileCount == files.Length && dirTicks == CachedProjectsDirWriteTicks && CachedProjectNamesById.Count > 0)
                         return CachedProjectNamesById;
 
                     var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
@@ -798,7 +958,7 @@ namespace AntigravitySidebar
                     }
 
                     CachedProjectNamesById = map;
-                    CachedProjectsDirWriteUtc = dirWrite;
+                    CachedProjectsDirWriteTicks = dirTicks;
                     CachedProjectsFileCount = files.Length;
                 }
                 catch { }
@@ -863,11 +1023,11 @@ namespace AntigravitySidebar
             if (string.IsNullOrEmpty(rawUri)) return string.Empty;
             try
             {
-                string decoded = Uri.UnescapeDataString(rawUri).Trim();
-                int q = decoded.IndexOfAny(new[] { '?', '#' });
+                string decoded = (rawUri.IndexOf('%') >= 0 ? Uri.UnescapeDataString(rawUri) : rawUri).Trim();
+                int q = decoded.IndexOfAny(UriQueryOrHashChars);
                 if (q >= 0) decoded = decoded.Substring(0, q);
                 decoded = decoded.TrimEnd('/', '\\');
-                int slash = decoded.LastIndexOfAny(new[] { '/', '\\' });
+                int slash = decoded.LastIndexOfAny(UriSlashChars);
                 if (slash >= 0 && slash + 1 < decoded.Length)
                 {
                     string seg = decoded.Substring(slash + 1).Trim();
@@ -883,12 +1043,12 @@ namespace AntigravitySidebar
         {
             lastWriteUtc = DateTime.MinValue;
             length = -1;
+            long ft;
+            if (!TryGetFastFileStamp(AntigravitySummariesProtoFile, out ft, out length) || ft <= 0)
+                return false;
             try
             {
-                if (!File.Exists(AntigravitySummariesProtoFile)) return false;
-                var fi = new FileInfo(AntigravitySummariesProtoFile);
-                lastWriteUtc = fi.LastWriteTimeUtc;
-                length = fi.Length;
+                lastWriteUtc = DateTime.FromFileTimeUtc(ft);
                 return true;
             }
             catch
@@ -899,16 +1059,24 @@ namespace AntigravitySidebar
 
         internal static List<ProjectEntry> LoadEffectiveProjects()
         {
+            long t0 = Stopwatch.GetTimestamp();
             List<AutoConvSummary> summaries = LoadParsedSummariesSorted();
+            List<ProjectEntry> result;
             if (AutoSyncTopProjects)
             {
                 var autoList = BuildAutoTopProjects(summaries, AutoProjectCount);
                 if (autoList.Count > 0)
+                {
+                    Interlocked.Exchange(ref PerfTelemetry.LastProtoScanTicks, Stopwatch.GetTimestamp() - t0);
+                    Interlocked.Increment(ref PerfTelemetry.ProtoScanCount);
                     return autoList;
+                }
             }
-            List<ProjectEntry> manual = LoadProjects();
-            EnrichManualProjects(manual, summaries);
-            return manual;
+            result = LoadProjects();
+            EnrichManualProjects(result, summaries);
+            Interlocked.Exchange(ref PerfTelemetry.LastProtoScanTicks, Stopwatch.GetTimestamp() - t0);
+            Interlocked.Increment(ref PerfTelemetry.ProtoScanCount);
+            return result;
         }
 
         internal static bool AreProjectListsEqual(List<ProjectEntry> a, List<ProjectEntry> b)
@@ -942,51 +1110,419 @@ namespace AntigravitySidebar
             return true;
         }
 
-        // Pure zero-dependency protobuf reader for Antigravity's agyhub_summaries_proto.pb (Running first, then recent activity)
-        private static List<AutoConvSummary> LoadParsedSummariesSorted()
+        private struct ProtoSpanEntry
         {
-            var summaries = new List<AutoConvSummary>();
-            byte[] buf = ReadFileBytesShared(AntigravitySummariesProtoFile);
-            if (buf == null || buf.Length == 0) return summaries;
+            public int CidOff, CidLen;
+            public int TitleOff, TitleLen;
+            public int WsUriOff, WsUriLen;
+            public int ProjIdOff, ProjIdLen;
+            public long TsSec;
+            public long TsNano;
+            public bool IsRunning;
+        }
 
-            Dictionary<string, string> projectNames = GetProjectNamesById();
-            try
-            {
-                int pos = 0;
-                int end = buf.Length;
-                while (pos < end)
-                {
-                    ulong tag;
-                    if (!TryReadVarint(buf, ref pos, end, out tag)) break;
-                    int fieldNum = (int)(tag >> 3);
-                    int wireType = (int)(tag & 7);
-                    if (fieldNum == 1 && wireType == 2)
-                    {
-                        ulong len;
-                        if (!TryReadVarint(buf, ref pos, end, out len)) break;
-                        int entryEnd = pos + (int)len;
-                        if (entryEnd < pos || entryEnd > end) break;
-                        AutoConvSummary item = ParseSummaryMapEntry(buf, pos, entryEnd, projectNames);
-                        if (item != null && !item.IsArchived)
-                            summaries.Add(item);
-                        pos = entryEnd;
-                    }
-                    else
-                    {
-                        if (!SkipProtoField(buf, ref pos, end, wireType)) break;
-                    }
-                }
-            }
-            catch { }
-
-            summaries.Sort(delegate(AutoConvSummary x, AutoConvSummary y)
+        private sealed class ProtoSpanComparer : IComparer<ProtoSpanEntry>
+        {
+            public static readonly ProtoSpanComparer Instance = new ProtoSpanComparer();
+            public int Compare(ProtoSpanEntry x, ProtoSpanEntry y)
             {
                 if (x.IsRunning != y.IsRunning) return x.IsRunning ? -1 : 1;
-                int cmp = y.LastModifiedSec.CompareTo(x.LastModifiedSec);
-                if (cmp != 0) return cmp;
-                return y.LastModifiedNano.CompareTo(x.LastModifiedNano);
-            });
+                int cmp = y.TsSec.CompareTo(x.TsSec);
+                return (cmp != 0) ? cmp : y.TsNano.CompareTo(x.TsNano);
+            }
+        }
+
+        private static readonly object ProtoParseScratchLock = new object();
+        private static byte[] _protoSharedBuf = new byte[128 * 1024];
+        private static ProtoSpanEntry[] _protoSpanScratch = new ProtoSpanEntry[256];
+
+        private static int ReadFileIntoPooledBufferLocked(string path, ref byte[] poolBuf)
+        {
+            if (string.IsNullOrEmpty(path)) return 0;
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                try
+                {
+                    using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    {
+                        long flen = fs.Length;
+                        if (flen <= 0 || flen > 8 * 1024 * 1024) return 0;
+                        int len = (int)flen;
+                        if (poolBuf == null || poolBuf.Length < len)
+                            poolBuf = new byte[Math.Max(len + 16384, (poolBuf != null ? poolBuf.Length * 2 : 131072))];
+                        int offset = 0;
+                        while (offset < len)
+                        {
+                            int n = fs.Read(poolBuf, offset, len - offset);
+                            if (n <= 0) break;
+                            offset += n;
+                        }
+                        return offset;
+                    }
+                }
+                catch
+                {
+                    if (attempt == 0) Thread.Sleep(10);
+                }
+            }
+            return 0;
+        }
+
+        // Zero-allocation two-pass Span protobuf scanner for agyhub_summaries_proto.pb:
+        // Pass 1 scans raw byte offsets/varints and discards subagent/archived entries (~78% of file!) with ZERO UTF-8 string allocations!
+        // Pass 2 sorts lightweight structs in-place and decodes UTF-8 strings ONLY for active user conversations!
+        private static List<AutoConvSummary> LoadParsedSummariesSorted()
+        {
+            var summaries = new List<AutoConvSummary>(24);
+            Dictionary<string, string> projectNames = GetProjectNamesById();
+
+            lock (ProtoParseScratchLock)
+            {
+                int end = ReadFileIntoPooledBufferLocked(AntigravitySummariesProtoFile, ref _protoSharedBuf);
+                if (end <= 0) return summaries;
+
+                byte[] buf = _protoSharedBuf;
+                int spanCount = 0;
+                try
+                {
+                    int pos = 0;
+                    while (pos < end)
+                    {
+                        ulong tag;
+                        if (!TryReadVarint(buf, ref pos, end, out tag)) break;
+                        int fieldNum = (int)(tag >> 3);
+                        int wireType = (int)(tag & 7);
+                        if (fieldNum == 1 && wireType == 2)
+                        {
+                            ulong len;
+                            if (!TryReadVarint(buf, ref pos, end, out len)) break;
+                            int entryEnd = pos + (int)len;
+                            if (entryEnd < pos || entryEnd > end) break;
+                            ProtoSpanEntry spanItem;
+                            if (TryScanSummaryMapEntrySpan(buf, pos, entryEnd, out spanItem))
+                            {
+                                if (spanCount >= _protoSpanScratch.Length)
+                                {
+                                    var grown = new ProtoSpanEntry[_protoSpanScratch.Length * 2];
+                                    Array.Copy(_protoSpanScratch, 0, grown, 0, spanCount);
+                                    _protoSpanScratch = grown;
+                                }
+                                _protoSpanScratch[spanCount++] = spanItem;
+                            }
+                            pos = entryEnd;
+                        }
+                        else
+                        {
+                            if (!SkipProtoField(buf, ref pos, end, wireType)) break;
+                        }
+                    }
+                }
+                catch { }
+
+                if (spanCount <= 0) return summaries;
+                if (spanCount > 1)
+                    Array.Sort(_protoSpanScratch, 0, spanCount, ProtoSpanComparer.Instance);
+
+                for (int i = 0; i < spanCount; i++)
+                {
+                    AutoConvSummary materialized = MaterializeSummaryFromSpan(buf, ref _protoSpanScratch[i], projectNames);
+                    if (materialized != null)
+                        summaries.Add(materialized);
+                }
+            }
             return summaries;
+        }
+
+        private static bool TryScanSummaryMapEntrySpan(byte[] buf, int start, int end, out ProtoSpanEntry entry)
+        {
+            entry = new ProtoSpanEntry();
+            int pos = start;
+            int cidO = 0, cidL = 0;
+            int valStart = -1, valEnd = -1;
+            while (pos < end)
+            {
+                ulong tag;
+                if (!TryReadVarint(buf, ref pos, end, out tag)) return false;
+                int fn = (int)(tag >> 3);
+                int wt = (int)(tag & 7);
+                if (fn == 1 && wt == 2)
+                {
+                    ulong len;
+                    if (!TryReadVarint(buf, ref pos, end, out len)) return false;
+                    int subEnd = pos + (int)len;
+                    if (subEnd < pos || subEnd > end) return false;
+                    cidO = pos;
+                    cidL = (int)len;
+                    pos = subEnd;
+                }
+                else if (fn == 2 && wt == 2)
+                {
+                    ulong len;
+                    if (!TryReadVarint(buf, ref pos, end, out len)) return false;
+                    int subEnd = pos + (int)len;
+                    if (subEnd < pos || subEnd > end) return false;
+                    valStart = pos;
+                    valEnd = subEnd;
+                    pos = subEnd;
+                }
+                else
+                {
+                    if (!SkipProtoField(buf, ref pos, end, wt)) return false;
+                }
+            }
+            if (valStart < 0) return false;
+
+            int titleO = 0, titleL = 0;
+            int customO = 0, customL = 0;
+            int wsUriO = 0, wsUriL = 0;
+            int metaUriO = 0, metaUriL = 0;
+            int projIdO = 0, projIdL = 0;
+            long tsSec = 0, tsNano = 0;
+            ulong status = 0, notFullyIdle = 0;
+
+            pos = valStart;
+            while (pos < valEnd)
+            {
+                ulong tag;
+                if (!TryReadVarint(buf, ref pos, valEnd, out tag)) break;
+                int fn = (int)(tag >> 3);
+                int wt = (int)(tag & 7);
+                if (fn == 1 && wt == 2)
+                {
+                    ulong len;
+                    if (!TryReadVarint(buf, ref pos, valEnd, out len)) break;
+                    int subEnd = pos + (int)len;
+                    if (subEnd < pos || subEnd > valEnd) break;
+                    titleO = pos;
+                    titleL = (int)len;
+                    pos = subEnd;
+                }
+                else if (fn == 3 && wt == 2)
+                {
+                    ulong len;
+                    if (!TryReadVarint(buf, ref pos, valEnd, out len)) break;
+                    int subEnd = pos + (int)len;
+                    if (subEnd < pos || subEnd > valEnd) break;
+                    ParseProtoTimestamp(buf, pos, subEnd, out tsSec, out tsNano);
+                    pos = subEnd;
+                }
+                else if (fn == 5 && wt == 0)
+                {
+                    if (!TryReadVarint(buf, ref pos, valEnd, out status)) break;
+                }
+                else if (fn == 9 && wt == 2)
+                {
+                    ulong len;
+                    if (!TryReadVarint(buf, ref pos, valEnd, out len)) break;
+                    int subEnd = pos + (int)len;
+                    if (subEnd < pos || subEnd > valEnd) break;
+                    int uO, uL;
+                    if (TryScanFirstStringSpan(buf, pos, subEnd, out uO, out uL) && uL > 0)
+                    {
+                        wsUriO = uO;
+                        wsUriL = uL;
+                    }
+                    pos = subEnd;
+                }
+                else if (fn == 21 && wt == 0)
+                {
+                    if (!TryReadVarint(buf, ref pos, valEnd, out notFullyIdle)) break;
+                }
+                else if (fn == 15 && wt == 2)
+                {
+                    ulong len;
+                    if (!TryReadVarint(buf, ref pos, valEnd, out len)) break;
+                    int subEnd = pos + (int)len;
+                    if (subEnd < pos || subEnd > valEnd) break;
+                    int ap = pos;
+                    while (ap < subEnd)
+                    {
+                        ulong atag;
+                        if (!TryReadVarint(buf, ref ap, subEnd, out atag)) break;
+                        int afn = (int)(atag >> 3);
+                        int awt = (int)(atag & 7);
+                        if (afn == 1 && awt == 2)
+                        {
+                            ulong alen;
+                            if (!TryReadVarint(buf, ref ap, subEnd, out alen)) break;
+                            int asub = ap + (int)alen;
+                            if (asub < ap || asub > subEnd) break;
+                            if (alen > 0) { customO = ap; customL = (int)alen; }
+                            ap = asub;
+                        }
+                        else if (afn == 4 && awt == 0)
+                        {
+                            ulong archVal;
+                            if (!TryReadVarint(buf, ref ap, subEnd, out archVal)) break;
+                            if (archVal != 0) return false; // Immediate zero-alloc discard of archived chats!
+                        }
+                        else
+                        {
+                            if (!SkipProtoField(buf, ref ap, subEnd, awt)) break;
+                        }
+                    }
+                    pos = subEnd;
+                }
+                else if (fn == 17 && wt == 2)
+                {
+                    ulong len;
+                    if (!TryReadVarint(buf, ref pos, valEnd, out len)) break;
+                    int subEnd = pos + (int)len;
+                    if (subEnd < pos || subEnd > valEnd) break;
+                    int mp = pos;
+                    while (mp < subEnd)
+                    {
+                        ulong mtag;
+                        if (!TryReadVarint(buf, ref mp, subEnd, out mtag)) break;
+                        int mfn = (int)(mtag >> 3);
+                        int mwt = (int)(mtag & 7);
+                        if (mfn == 1 && mwt == 2)
+                        {
+                            ulong mlen;
+                            if (!TryReadVarint(buf, ref mp, subEnd, out mlen)) break;
+                            int msub = mp + (int)mlen;
+                            if (msub < mp || msub > subEnd) break;
+                            int uO, uL;
+                            if (TryScanFirstStringSpan(buf, mp, msub, out uO, out uL) && uL > 0)
+                            {
+                                metaUriO = uO;
+                                metaUriL = uL;
+                            }
+                            mp = msub;
+                        }
+                        else if ((mfn == 4 || mfn == 5) && mwt == 2)
+                        {
+                            ulong mlen;
+                            if (!TryReadVarint(buf, ref mp, subEnd, out mlen)) break;
+                            if (mlen > 0) return false; // Immediate zero-alloc discard of subagent chats!
+                            int msub = mp + (int)mlen;
+                            if (msub < mp || msub > subEnd) break;
+                            mp = msub;
+                        }
+                        else if (mfn == 7 && mwt == 2)
+                        {
+                            ulong mlen;
+                            if (!TryReadVarint(buf, ref mp, subEnd, out mlen)) break;
+                            int msub = mp + (int)mlen;
+                            if (msub < mp || msub > subEnd) break;
+                            if (metaUriL == 0 && mlen > 0) { metaUriO = mp; metaUriL = (int)mlen; }
+                            mp = msub;
+                        }
+                        else if (mfn == 17 && mwt == 0)
+                        {
+                            ulong depth;
+                            if (!TryReadVarint(buf, ref mp, subEnd, out depth)) break;
+                            if (depth > 0) return false; // Immediate zero-alloc discard of nested subagent chats!
+                        }
+                        else if (mfn == 18 && mwt == 2)
+                        {
+                            ulong mlen;
+                            if (!TryReadVarint(buf, ref mp, subEnd, out mlen)) break;
+                            int msub = mp + (int)mlen;
+                            if (msub < mp || msub > subEnd) break;
+                            if (mlen > 0) { projIdO = mp; projIdL = (int)mlen; }
+                            mp = msub;
+                        }
+                        else
+                        {
+                            if (!SkipProtoField(buf, ref mp, subEnd, mwt)) break;
+                        }
+                    }
+                    pos = subEnd;
+                }
+                else
+                {
+                    if (!SkipProtoField(buf, ref pos, valEnd, wt)) break;
+                }
+            }
+
+            int effTitleO = customL > 0 ? customO : titleO;
+            int effTitleL = customL > 0 ? customL : titleL;
+            if (effTitleL <= 0) return false;
+
+            entry.CidOff = cidO; entry.CidLen = cidL;
+            entry.TitleOff = effTitleO; entry.TitleLen = effTitleL;
+            entry.WsUriOff = wsUriL > 0 ? wsUriO : metaUriO;
+            entry.WsUriLen = wsUriL > 0 ? wsUriL : metaUriL;
+            entry.ProjIdOff = projIdO; entry.ProjIdLen = projIdL;
+            entry.TsSec = tsSec;
+            entry.TsNano = tsNano;
+            entry.IsRunning = (status == 2 || notFullyIdle != 0);
+            return true;
+        }
+
+        private static bool TryScanFirstStringSpan(byte[] buf, int start, int end, out int strOff, out int strLen)
+        {
+            strOff = 0;
+            strLen = 0;
+            int pos = start;
+            while (pos < end)
+            {
+                ulong tag;
+                if (!TryReadVarint(buf, ref pos, end, out tag)) return false;
+                int fn = (int)(tag >> 3);
+                int wt = (int)(tag & 7);
+                if (fn == 1 && wt == 2)
+                {
+                    ulong len;
+                    if (!TryReadVarint(buf, ref pos, end, out len)) return false;
+                    int subEnd = pos + (int)len;
+                    if (subEnd < pos || subEnd > end) return false;
+                    strOff = pos;
+                    strLen = (int)len;
+                    return true;
+                }
+                if (!SkipProtoField(buf, ref pos, end, wt)) return false;
+            }
+            return false;
+        }
+
+        private static string DecodeTrimmedUtf8(byte[] buf, int off, int len)
+        {
+            if (len <= 0) return string.Empty;
+            int s = off;
+            int e = off + len;
+            while (s < e && buf[s] <= 0x20) s++;
+            while (e > s && buf[e - 1] <= 0x20) e--;
+            return (e > s) ? Encoding.UTF8.GetString(buf, s, e - s) : string.Empty;
+        }
+
+        private static AutoConvSummary MaterializeSummaryFromSpan(byte[] buf, ref ProtoSpanEntry sp, Dictionary<string, string> projectNames)
+        {
+            string effectiveTitle = DecodeTrimmedUtf8(buf, sp.TitleOff, sp.TitleLen);
+            if (string.IsNullOrEmpty(effectiveTitle)) return null;
+
+            string convId = DecodeTrimmedUtf8(buf, sp.CidOff, sp.CidLen);
+            string rawUri = DecodeTrimmedUtf8(buf, sp.WsUriOff, sp.WsUriLen);
+            string projectId = DecodeTrimmedUtf8(buf, sp.ProjIdOff, sp.ProjIdLen);
+
+            string folderName = ExtractFolderNameFromUri(rawUri);
+            bool isOutsideProj = string.IsNullOrEmpty(projectId) || projectId.StartsWith("outside-", StringComparison.OrdinalIgnoreCase);
+            string cleanProjId = isOutsideProj ? string.Empty : projectId;
+            string projectName = string.Empty;
+            if (!string.IsNullOrEmpty(cleanProjId) && projectNames != null)
+            {
+                string mapped;
+                if (projectNames.TryGetValue(cleanProjId, out mapped) && !string.IsNullOrEmpty(mapped))
+                    projectName = mapped;
+            }
+            if (string.IsNullOrEmpty(projectName) && !string.IsNullOrEmpty(folderName))
+                projectName = folderName;
+
+            bool hasProject = !string.IsNullOrEmpty(cleanProjId) || !string.IsNullOrEmpty(projectName);
+            return new AutoConvSummary
+            {
+                ConversationId = convId,
+                Title = effectiveTitle,
+                ProjectId = cleanProjId,
+                ProjectName = projectName,
+                WorkspaceFolderName = folderName,
+                HasProject = hasProject,
+                IsRunning = sp.IsRunning,
+                IsArchived = false,
+                LastModifiedSec = sp.TsSec,
+                LastModifiedNano = sp.TsNano
+            };
         }
 
         private static List<ProjectEntry> BuildAutoTopProjects(List<AutoConvSummary> summaries, int maxCount)
@@ -1180,188 +1716,6 @@ namespace AntigravitySidebar
             return null;
         }
 
-        private static AutoConvSummary ParseSummaryMapEntry(byte[] buf, int start, int end, Dictionary<string, string> projectNames)
-        {
-            int pos = start;
-            string convId = string.Empty;
-            int valStart = -1, valEnd = -1;
-            while (pos < end)
-            {
-                ulong tag;
-                if (!TryReadVarint(buf, ref pos, end, out tag)) return null;
-                int fn = (int)(tag >> 3);
-                int wt = (int)(tag & 7);
-                if (fn == 1 && wt == 2)
-                {
-                    ulong len;
-                    if (!TryReadVarint(buf, ref pos, end, out len)) return null;
-                    int subEnd = pos + (int)len;
-                    if (subEnd < pos || subEnd > end) return null;
-                    convId = Encoding.UTF8.GetString(buf, pos, (int)len).Trim();
-                    pos = subEnd;
-                }
-                else if (fn == 2 && wt == 2)
-                {
-                    ulong len;
-                    if (!TryReadVarint(buf, ref pos, end, out len)) return null;
-                    int subEnd = pos + (int)len;
-                    if (subEnd < pos || subEnd > end) return null;
-                    valStart = pos;
-                    valEnd = subEnd;
-                    pos = subEnd;
-                }
-                else
-                {
-                    if (!SkipProtoField(buf, ref pos, end, wt)) return null;
-                }
-            }
-            if (valStart < 0) return null;
-
-            string title = string.Empty;
-            string customTitle = string.Empty;
-            string workspaceUri = string.Empty;
-            string metaWorkspaceUri = string.Empty;
-            string projectId = string.Empty;
-            long tsSec = 0;
-            long tsNano = 0;
-            ulong status = 0;
-            ulong notFullyIdle = 0;
-            bool isSubagent = false;
-            bool isArchived = false;
-
-            pos = valStart;
-            while (pos < valEnd)
-            {
-                ulong tag;
-                if (!TryReadVarint(buf, ref pos, valEnd, out tag)) break;
-                int fn = (int)(tag >> 3);
-                int wt = (int)(tag & 7);
-                if (fn == 1 && wt == 2)
-                {
-                    ulong len;
-                    if (!TryReadVarint(buf, ref pos, valEnd, out len)) break;
-                    int subEnd = pos + (int)len;
-                    if (subEnd < pos || subEnd > valEnd) break;
-                    title = Encoding.UTF8.GetString(buf, pos, (int)len).Trim();
-                    pos = subEnd;
-                }
-                else if (fn == 3 && wt == 2)
-                {
-                    ulong len;
-                    if (!TryReadVarint(buf, ref pos, valEnd, out len)) break;
-                    int subEnd = pos + (int)len;
-                    if (subEnd < pos || subEnd > valEnd) break;
-                    ParseProtoTimestamp(buf, pos, subEnd, out tsSec, out tsNano);
-                    pos = subEnd;
-                }
-                else if (fn == 5 && wt == 0)
-                {
-                    if (!TryReadVarint(buf, ref pos, valEnd, out status)) break;
-                }
-                else if (fn == 9 && wt == 2)
-                {
-                    ulong len;
-                    if (!TryReadVarint(buf, ref pos, valEnd, out len)) break;
-                    int subEnd = pos + (int)len;
-                    if (subEnd < pos || subEnd > valEnd) break;
-                    string u = ParseFirstStringField(buf, pos, subEnd);
-                    if (!string.IsNullOrEmpty(u)) workspaceUri = u;
-                    pos = subEnd;
-                }
-                else if (fn == 21 && wt == 0)
-                {
-                    if (!TryReadVarint(buf, ref pos, valEnd, out notFullyIdle)) break;
-                }
-                else if (fn == 15 && wt == 2)
-                {
-                    ulong len;
-                    if (!TryReadVarint(buf, ref pos, valEnd, out len)) break;
-                    int subEnd = pos + (int)len;
-                    if (subEnd < pos || subEnd > valEnd) break;
-                    string ct;
-                    bool arch;
-                    ParseAnnotationsFields(buf, pos, subEnd, out ct, out arch);
-                    if (!string.IsNullOrEmpty(ct)) customTitle = ct;
-                    if (arch) isArchived = true;
-                    pos = subEnd;
-                }
-                else if (fn == 17 && wt == 2)
-                {
-                    ulong len;
-                    if (!TryReadVarint(buf, ref pos, valEnd, out len)) break;
-                    int subEnd = pos + (int)len;
-                    if (subEnd < pos || subEnd > valEnd) break;
-                    bool sub;
-                    string pid;
-                    string mUri;
-                    ParseMetadataFields(buf, pos, subEnd, out sub, out pid, out mUri);
-                    if (sub) isSubagent = true;
-                    if (!string.IsNullOrEmpty(pid)) projectId = pid;
-                    if (!string.IsNullOrEmpty(mUri)) metaWorkspaceUri = mUri;
-                    pos = subEnd;
-                }
-                else
-                {
-                    if (!SkipProtoField(buf, ref pos, valEnd, wt)) break;
-                }
-            }
-
-            if (isSubagent || isArchived) return null;
-            string effectiveTitle = !string.IsNullOrEmpty(customTitle) ? customTitle : title;
-            if (string.IsNullOrEmpty(effectiveTitle)) return null;
-
-            string folderName = ExtractFolderNameFromUri(!string.IsNullOrEmpty(workspaceUri) ? workspaceUri : metaWorkspaceUri);
-            bool isOutsideProj = string.IsNullOrEmpty(projectId) || projectId.StartsWith("outside-", StringComparison.OrdinalIgnoreCase);
-            string cleanProjId = isOutsideProj ? string.Empty : projectId;
-            string projectName = string.Empty;
-            if (!string.IsNullOrEmpty(cleanProjId) && projectNames != null)
-            {
-                string mapped;
-                if (projectNames.TryGetValue(cleanProjId, out mapped) && !string.IsNullOrEmpty(mapped))
-                    projectName = mapped;
-            }
-            if (string.IsNullOrEmpty(projectName) && !string.IsNullOrEmpty(folderName))
-                projectName = folderName;
-
-            bool hasProject = !string.IsNullOrEmpty(cleanProjId) || !string.IsNullOrEmpty(projectName);
-
-            return new AutoConvSummary
-            {
-                ConversationId = convId,
-                Title = effectiveTitle,
-                ProjectId = cleanProjId,
-                ProjectName = projectName,
-                WorkspaceFolderName = folderName,
-                HasProject = hasProject,
-                IsRunning = (status == 2 || notFullyIdle != 0),
-                IsArchived = false,
-                LastModifiedSec = tsSec,
-                LastModifiedNano = tsNano
-            };
-        }
-
-        private static string ParseFirstStringField(byte[] buf, int start, int end)
-        {
-            int pos = start;
-            while (pos < end)
-            {
-                ulong tag;
-                if (!TryReadVarint(buf, ref pos, end, out tag)) return string.Empty;
-                int fn = (int)(tag >> 3);
-                int wt = (int)(tag & 7);
-                if (fn == 1 && wt == 2)
-                {
-                    ulong len;
-                    if (!TryReadVarint(buf, ref pos, end, out len)) return string.Empty;
-                    int subEnd = pos + (int)len;
-                    if (subEnd < pos || subEnd > end) return string.Empty;
-                    return Encoding.UTF8.GetString(buf, pos, (int)len).Trim();
-                }
-                if (!SkipProtoField(buf, ref pos, end, wt)) return string.Empty;
-            }
-            return string.Empty;
-        }
-
         private static void ParseProtoTimestamp(byte[] buf, int start, int end, out long sec, out long nano)
         {
             sec = 0;
@@ -1384,102 +1738,6 @@ namespace AntigravitySidebar
                     ulong v;
                     if (!TryReadVarint(buf, ref pos, end, out v)) return;
                     nano = unchecked((long)v);
-                }
-                else
-                {
-                    if (!SkipProtoField(buf, ref pos, end, wt)) return;
-                }
-            }
-        }
-
-        private static void ParseAnnotationsFields(byte[] buf, int start, int end, out string customTitle, out bool isArchived)
-        {
-            customTitle = string.Empty;
-            isArchived = false;
-            int pos = start;
-            while (pos < end)
-            {
-                ulong tag;
-                if (!TryReadVarint(buf, ref pos, end, out tag)) return;
-                int fn = (int)(tag >> 3);
-                int wt = (int)(tag & 7);
-                if (fn == 1 && wt == 2)
-                {
-                    ulong len;
-                    if (!TryReadVarint(buf, ref pos, end, out len)) return;
-                    int subEnd = pos + (int)len;
-                    if (subEnd < pos || subEnd > end) return;
-                    customTitle = Encoding.UTF8.GetString(buf, pos, (int)len).Trim();
-                    pos = subEnd;
-                }
-                else if (fn == 4 && wt == 0)
-                {
-                    ulong archVal;
-                    if (!TryReadVarint(buf, ref pos, end, out archVal)) return;
-                    if (archVal != 0) isArchived = true;
-                }
-                else
-                {
-                    if (!SkipProtoField(buf, ref pos, end, wt)) return;
-                }
-            }
-        }
-
-        private static void ParseMetadataFields(byte[] buf, int start, int end, out bool isSubagent, out string projectId, out string workspaceUri)
-        {
-            isSubagent = false;
-            projectId = string.Empty;
-            workspaceUri = string.Empty;
-            int pos = start;
-            while (pos < end)
-            {
-                ulong tag;
-                if (!TryReadVarint(buf, ref pos, end, out tag)) return;
-                int fn = (int)(tag >> 3);
-                int wt = (int)(tag & 7);
-                if (fn == 1 && wt == 2)
-                {
-                    ulong len;
-                    if (!TryReadVarint(buf, ref pos, end, out len)) return;
-                    int subEnd = pos + (int)len;
-                    if (subEnd < pos || subEnd > end) return;
-                    string u = ParseFirstStringField(buf, pos, subEnd);
-                    if (!string.IsNullOrEmpty(u)) workspaceUri = u;
-                    pos = subEnd;
-                }
-                else if ((fn == 4 || fn == 5) && wt == 2)
-                {
-                    ulong len;
-                    if (!TryReadVarint(buf, ref pos, end, out len)) return;
-                    int subEnd = pos + (int)len;
-                    if (subEnd < pos || subEnd > end) return;
-                    if (len > 0) isSubagent = true; // non-empty agent_name or parent_conversation_id
-                    pos = subEnd;
-                }
-                else if (fn == 7 && wt == 2)
-                {
-                    ulong len;
-                    if (!TryReadVarint(buf, ref pos, end, out len)) return;
-                    int subEnd = pos + (int)len;
-                    if (subEnd < pos || subEnd > end) return;
-                    if (string.IsNullOrEmpty(workspaceUri))
-                        workspaceUri = Encoding.UTF8.GetString(buf, pos, (int)len).Trim();
-                    pos = subEnd;
-                }
-                else if (fn == 17 && wt == 0)
-                {
-                    ulong depth;
-                    if (!TryReadVarint(buf, ref pos, end, out depth)) return;
-                    if (depth > 0) isSubagent = true; // nesting_depth > 0
-                }
-                else if (fn == 18 && wt == 2)
-                {
-                    ulong len;
-                    if (!TryReadVarint(buf, ref pos, end, out len)) return;
-                    int subEnd = pos + (int)len;
-                    if (subEnd < pos || subEnd > end) return;
-                    projectId = Encoding.UTF8.GetString(buf, pos, (int)len).Trim();
-                    pos = subEnd;
                 }
                 else
                 {
@@ -1677,7 +1935,7 @@ namespace AntigravitySidebar
         }
 
         // Off-screen GPU surface readiness probe: captures Antigravity's private DirectComposition buffer BEHIND the curtain
-        // via PrintWindow(PW_RENDERFULLCONTENT) and checks whether the chat transcript canvas has painted non-blank content!
+        // via PrintWindow(PW_RENDERFULLCONTENT) into the shared reusable scratch DIBSection (zero 7.8MB per-poll allocation churn)!
         internal static bool ProbeCanvasHasContent(IntPtr hwnd, bool light)
         {
             if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return true;
@@ -1687,86 +1945,72 @@ namespace AntigravitySidebar
             int h = r.Bottom - r.Top;
             if (w < 120 || h < 160) return true;
 
-            IntPtr screenDc = GetDC(IntPtr.Zero);
-            if (screenDc == IntPtr.Zero) return true;
-            IntPtr memDc = IntPtr.Zero;
-            IntPtr hDib = IntPtr.Zero;
-            IntPtr oldObj = IntPtr.Zero;
-            IntPtr pBits = IntPtr.Zero;
-            try
+            lock (_probeScratchLock)
             {
-                memDc = CreateCompatibleDC(screenDc);
-                var bmi = new BITMAPINFO();
-                bmi.bmiHeader.biSize = (uint)Marshal.SizeOf(typeof(BITMAPINFOHEADER));
-                bmi.bmiHeader.biWidth = w;
-                bmi.bmiHeader.biHeight = -h; // top-down
-                bmi.bmiHeader.biPlanes = 1;
-                bmi.bmiHeader.biBitCount = 32;
-                bmi.bmiHeader.biCompression = 0;
-
-                hDib = CreateDIBSection(screenDc, ref bmi, 0, out pBits, IntPtr.Zero, 0);
-                if (hDib == IntPtr.Zero || pBits == IntPtr.Zero) return true;
-                oldObj = SelectObject(memDc, hDib);
-
-                if (!PrintWindow(hwnd, memDc, PW_RENDERFULLCONTENT))
-                    return true;
-
-                // Sample a 10x8 grid across the chat transcript region (x: 14%..86%, y: 16%..66%),
-                // explicitly skipping the centered loading spinner box (x: 42%..58%, y: 36%..64%) so we don't even flash a 1-frame spinner!
-                int nonBlank = 0;
-                int xStart = (int)(w * 0.14);
-                int xStep = Math.Max(4, (int)(w * 0.72) / 10);
-                int yStart = (int)(h * 0.16);
-                int yStep = Math.Max(4, (int)(h * 0.50) / 8);
-                int spinL = (int)(w * 0.42), spinR = (int)(w * 0.58);
-                int spinT = (int)(h * 0.36), spinB = (int)(h * 0.64);
-
-                for (int iy = 0; iy < 8; iy++)
+                IntPtr screenDc = GetDC(IntPtr.Zero);
+                if (screenDc == IntPtr.Zero) return true;
+                try
                 {
-                    int py = Math.Min(h - 4, yStart + iy * yStep);
-                    int rowBase = py * w;
-                    for (int ix = 0; ix < 10; ix++)
-                    {
-                        int px = Math.Min(w - 4, xStart + ix * xStep);
-                        if (px >= spinL && px <= spinR && py >= spinT && py <= spinB)
-                            continue;
+                    IntPtr memDc, pBits;
+                    int stride;
+                    if (!EnsureProbeScratchLocked(screenDc, w, h, out memDc, out pBits, out stride))
+                        return true;
 
-                        int argb = Marshal.ReadInt32(pBits, (rowBase + px) * 4);
-                        int cr = (argb >> 16) & 0xFF;
-                        int cg = (argb >> 8) & 0xFF;
-                        int cb = argb & 0xFF;
-                        if (light)
+                    if (!PrintWindow(hwnd, memDc, PW_RENDERFULLCONTENT))
+                        return true;
+
+                    int nonBlank = 0;
+                    int xStart = (int)(w * 0.14);
+                    int xStep = Math.Max(4, (int)(w * 0.72) / 10);
+                    int yStart = (int)(h * 0.16);
+                    int yStep = Math.Max(4, (int)(h * 0.50) / 8);
+                    int spinL = (int)(w * 0.42), spinR = (int)(w * 0.58);
+                    int spinT = (int)(h * 0.36), spinB = (int)(h * 0.64);
+
+                    for (int iy = 0; iy < 8; iy++)
+                    {
+                        int py = Math.Min(h - 4, yStart + iy * yStep);
+                        int rowBase = py * stride;
+                        for (int ix = 0; ix < 10; ix++)
                         {
-                            if (cr < 240 || cg < 240 || cb < 240)
+                            int px = Math.Min(w - 4, xStart + ix * xStep);
+                            if (px >= spinL && px <= spinR && py >= spinT && py <= spinB)
+                                continue;
+
+                            int argb = Marshal.ReadInt32(pBits, (rowBase + px) * 4);
+                            int cr = (argb >> 16) & 0xFF;
+                            int cg = (argb >> 8) & 0xFF;
+                            int cb = argb & 0xFF;
+                            if (light)
                             {
-                                if (++nonBlank >= 3) return true;
+                                if (cr < 240 || cg < 240 || cb < 240)
+                                {
+                                    if (++nonBlank >= 3) return true;
+                                }
                             }
-                        }
-                        else
-                        {
-                            if (cr > 48 || cg > 50 || cb > 56)
+                            else
                             {
-                                if (++nonBlank >= 3) return true;
+                                if (cr > 48 || cg > 50 || cb > 56)
+                                {
+                                    if (++nonBlank >= 3) return true;
+                                }
                             }
                         }
                     }
+                    return false;
                 }
-                return false;
-            }
-            catch
-            {
-                return true;
-            }
-            finally
-            {
-                if (oldObj != IntPtr.Zero && memDc != IntPtr.Zero) SelectObject(memDc, oldObj);
-                if (hDib != IntPtr.Zero) DeleteObject(hDib);
-                if (memDc != IntPtr.Zero) DeleteDC(memDc);
-                ReleaseDC(IntPtr.Zero, screenDc);
+                catch
+                {
+                    return true;
+                }
+                finally
+                {
+                    ReleaseDC(IntPtr.Zero, screenDc);
+                }
             }
         }
 
-        // Off-screen cold-boot readiness probe: waits past ALL pre-ready stages:
+        // Off-screen cold-boot readiness probe (reusing shared _probeDib buffer across polls):
         //   Stage 1: Electron #262626/#000000 boot frame or blank #FFFFFF shell with native [-][□][x] caption buttons on the right
         //   Stage 2: React outer shell with pulsing center 'A' splash before the chat composer mounts
         //   Stage 3: Chat composer mounted ('No Model Selected') ~100ms before user/model hydration & center greeting/messages render
@@ -1788,172 +2032,749 @@ namespace AntigravitySidebar
             int visH = h - bT - bB;
             if (visW < 140 || visH < 180) return false;
 
-            IntPtr screenDc = GetDC(IntPtr.Zero);
-            if (screenDc == IntPtr.Zero) return true;
-            IntPtr memDc = IntPtr.Zero;
-            IntPtr hDib = IntPtr.Zero;
-            IntPtr oldObj = IntPtr.Zero;
-            IntPtr pBits = IntPtr.Zero;
-            try
+            lock (_probeScratchLock)
             {
-                memDc = CreateCompatibleDC(screenDc);
-                var bmi = new BITMAPINFO();
-                bmi.bmiHeader.biSize = (uint)Marshal.SizeOf(typeof(BITMAPINFOHEADER));
-                bmi.bmiHeader.biWidth = w;
-                bmi.bmiHeader.biHeight = -h;
-                bmi.bmiHeader.biPlanes = 1;
-                bmi.bmiHeader.biBitCount = 32;
-                bmi.bmiHeader.biCompression = 0;
-
-                hDib = CreateDIBSection(screenDc, ref bmi, 0, out pBits, IntPtr.Zero, 0);
-                if (hDib == IntPtr.Zero || pBits == IntPtr.Zero) return false;
-                oldObj = SelectObject(memDc, hDib);
-
-                if (!PrintWindow(hwnd, memDc, PW_RENDERFULLCONTENT))
-                    return false;
-
-                // 1. Sample header background at center-top (x ~ 52% of visW, y ~ 22 DIP)
-                int hdrY = Math.Min(h - 4, bT + Math.Max(8, (int)Math.Round(22 * scale)));
-                int hdrX = Math.Min(w - 4, bL + (int)(visW * 0.52));
-                int hdrArgb = Marshal.ReadInt32(pBits, (hdrY * w + hdrX) * 4);
-                int hr = (hdrArgb >> 16) & 0xFF;
-                int hg = (hdrArgb >> 8) & 0xFF;
-                int hb = hdrArgb & 0xFF;
-
-                if (light)
+                IntPtr screenDc = GetDC(IntPtr.Zero);
+                if (screenDc == IntPtr.Zero) return true;
+                try
                 {
-                    if (hr < 220 || hg < 220 || hb < 220)
-                    {
-                        toolbarMountedAtMs = 0;
-                        composerMountedAtMs = 0;
+                    IntPtr memDc, pBits;
+                    int stride;
+                    if (!EnsureProbeScratchLocked(screenDc, w, h, out memDc, out pBits, out stride))
                         return false;
-                    }
-                }
-                else
-                {
+
+                    if (!PrintWindow(hwnd, memDc, PW_RENDERFULLCONTENT))
+                        return false;
+
+                    // 1. Sample header background at center-top (x ~ 52% of visW, y ~ 22 DIP)
+                    int hdrY = Math.Min(h - 4, bT + Math.Max(8, (int)Math.Round(22 * scale)));
+                    int hdrX = Math.Min(w - 4, bL + (int)(visW * 0.52));
+                    int hdrArgb = Marshal.ReadInt32(pBits, (hdrY * stride + hdrX) * 4);
+                    int hr = (hdrArgb >> 16) & 0xFF;
+                    int hg = (hdrArgb >> 8) & 0xFF;
+                    int hb = hdrArgb & 0xFF;
+
                     if ((hr == 0 && hg == 0 && hb == 0) || (hr == 38 && hg == 38 && hb == 38))
                     {
                         toolbarMountedAtMs = 0;
                         composerMountedAtMs = 0;
                         return false;
                     }
-                }
+                    bool surfaceLight = (hr + hg + hb) >= 384;
 
-                // 2. Strictly scan React's LEFT workbench toolbar (x: 14..195 DIP, <= 44% visW; y: 15..33 DIP)
-                // Completely excludes Windows/Electron's native [-][□][x] titleBarOverlay buttons on the far right!
-                int leftToolbarHits = 0;
-                int tbXMin = bL + Math.Max(8, (int)Math.Round(14 * scale));
-                int tbXMax = bL + Math.Min((int)(visW * 0.44), (int)Math.Round(195 * scale));
-                int tbXStep = Math.Max(2, (int)Math.Round(3 * scale));
-                int tbYMin = bT + Math.Max(8, (int)Math.Round(15 * scale));
-                int tbYMax = Math.Min(h - 4, bT + (int)Math.Round(33 * scale));
-                int tbYStep = Math.Max(2, (int)Math.Round(3 * scale));
+                    // 2. Strictly scan React's LEFT workbench toolbar (x: 14..195 DIP, <= 44% visW; y: 15..33 DIP)
+                    int leftToolbarHits = 0;
+                    int tbXMin = bL + Math.Max(8, (int)Math.Round(14 * scale));
+                    int tbXMax = bL + Math.Min((int)(visW * 0.44), (int)Math.Round(195 * scale));
+                    int tbXStep = Math.Max(2, (int)Math.Round(3 * scale));
+                    int tbYMin = bT + Math.Max(8, (int)Math.Round(15 * scale));
+                    int tbYMax = Math.Min(h - 4, bT + (int)Math.Round(33 * scale));
+                    int tbYStep = Math.Max(2, (int)Math.Round(3 * scale));
 
-                for (int py = tbYMin; py <= tbYMax && leftToolbarHits < 6; py += tbYStep)
-                {
-                    int rowBase = py * w;
-                    for (int px = tbXMin; px <= tbXMax; px += tbXStep)
+                    for (int py = tbYMin; py <= tbYMax && leftToolbarHits < 6; py += tbYStep)
                     {
-                        int argb = Marshal.ReadInt32(pBits, (rowBase + px) * 4);
-                        int cr = (argb >> 16) & 0xFF;
-                        int cg = (argb >> 8) & 0xFF;
-                        int cb = argb & 0xFF;
-                        int diff = Math.Abs(cr - hr) + Math.Abs(cg - hg) + Math.Abs(cb - hb);
-                        if (diff >= 90)
+                        int rowBase = py * stride;
+                        for (int px = tbXMin; px <= tbXMax; px += tbXStep)
                         {
-                            if (++leftToolbarHits >= 6) break;
+                            int argb = Marshal.ReadInt32(pBits, (rowBase + px) * 4);
+                            int cr = (argb >> 16) & 0xFF;
+                            int cg = (argb >> 8) & 0xFF;
+                            int cb = argb & 0xFF;
+                            int diff = Math.Abs(cr - hr) + Math.Abs(cg - hg) + Math.Abs(cb - hb);
+                            if (diff >= 85)
+                            {
+                                if (++leftToolbarHits >= 6) break;
+                            }
                         }
                     }
-                }
 
-                if (leftToolbarHits < 6)
-                {
-                    toolbarMountedAtMs = 0;
-                    composerMountedAtMs = 0;
+                    if (leftToolbarHits < 6)
+                    {
+                        toolbarMountedAtMs = 0;
+                        composerMountedAtMs = 0;
+                        return false;
+                    }
+
+                    if (toolbarMountedAtMs <= 0)
+                        toolbarMountedAtMs = Math.Max(1, elapsedMs);
+
+                    // 3. Ensure React bottom chat composer has mounted past the pulsing center 'A' splash!
+                    int composerHits = 0;
+                    int cXStart = bL + (int)(visW * 0.14);
+                    int cXEnd = bL + (int)(visW * 0.86);
+                    int cXStep = Math.Max(4, (cXEnd - cXStart) / 18);
+                    int cYStart = Math.Max(tbYMax + 10, bT + visH - (int)Math.Round(146 * scale));
+                    int cYEnd = Math.Max(cYStart + 8, bT + visH - (int)Math.Round(22 * scale));
+                    int cYStep = Math.Max(2, (int)Math.Round(3 * scale));
+
+                    for (int py = cYStart; py <= cYEnd && py < h - 4 && composerHits < 4; py += cYStep)
+                    {
+                        int rowBase = py * stride;
+                        for (int px = cXStart; px <= cXEnd && px < w - 4; px += cXStep)
+                        {
+                            int argb = Marshal.ReadInt32(pBits, (rowBase + px) * 4);
+                            int cr = (argb >> 16) & 0xFF;
+                            int cg = (argb >> 8) & 0xFF;
+                            int cb = argb & 0xFF;
+                            if (Math.Abs(cr - hr) + Math.Abs(cg - hg) + Math.Abs(cb - hb) >= 48 ||
+                                (surfaceLight ? (cr < 218 || cg < 218 || cb < 218) : (cr > 68 || cg > 70 || cb > 78)))
+                            {
+                                if (++composerHits >= 4) break;
+                            }
+                        }
+                    }
+
+                    if (composerHits < 4)
+                    {
+                        composerMountedAtMs = 0;
+                        return (elapsedMs - toolbarMountedAtMs) >= 320;
+                    }
+
+                    if (composerMountedAtMs <= 0)
+                        composerMountedAtMs = Math.Max(1, elapsedMs);
+
+                    // 4. Confirm center body hydration ('Good to see you...' / short Chinese greeting / chat transcript)
+                    // Fine 4-DIP vertical stride across center greeting zone prevents 42-DIP row gaps from skipping single-line greetings!
+                    int bodyHits = 0;
+                    int bYStart = bT + (int)(visH * 0.14);
+                    int bYEnd = Math.Max(bYStart + 16, cYStart - (int)Math.Round(18 * scale));
+                    int bYStep = Math.Max(3, (int)Math.Round(4 * scale));
+                    int bXStep = Math.Max(3, (int)Math.Round(5 * scale));
+                    for (int py = bYStart; py <= bYEnd && py < h - 4; py += bYStep)
+                    {
+                        int rowBase = py * stride;
+                        for (int px = cXStart; px <= cXEnd && px < w - 4; px += bXStep)
+                        {
+                            int argb = Marshal.ReadInt32(pBits, (rowBase + px) * 4);
+                            int cr = (argb >> 16) & 0xFF;
+                            int cg = (argb >> 8) & 0xFF;
+                            int cb = argb & 0xFF;
+                            if (Math.Abs(cr - hr) + Math.Abs(cg - hg) + Math.Abs(cb - hb) >= 48 ||
+                                (surfaceLight ? (cr < 218 || cg < 218 || cb < 218) : (cr > 68 || cg > 70 || cb > 78)))
+                            {
+                                if (++bodyHits >= 4)
+                                {
+                                    Volatile.Write(ref PerfTelemetry.LastColdProbeBranch, 1);
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+
+                    if ((elapsedMs - composerMountedAtMs) >= 95)
+                    {
+                        Volatile.Write(ref PerfTelemetry.LastColdProbeBranch, 2);
+                        return true;
+                    }
                     return false;
                 }
-
-                if (toolbarMountedAtMs <= 0)
-                    toolbarMountedAtMs = Math.Max(1, elapsedMs);
-
-                // 3. Ensure React bottom chat composer has mounted past the pulsing center 'A' splash!
-                // Scan bottom composer interior (x: 14%..86% of visW, y: visBottom - 140 DIP .. visBottom - 24 DIP)
-                int composerHits = 0;
-                int cXStart = bL + (int)(visW * 0.14);
-                int cXEnd = bL + (int)(visW * 0.86);
-                int cXStep = Math.Max(4, (cXEnd - cXStart) / 18);
-                int cYStart = Math.Max(tbYMax + 10, bT + visH - (int)Math.Round(140 * scale));
-                int cYEnd = Math.Max(cYStart + 8, bT + visH - (int)Math.Round(24 * scale));
-                int cYStep = Math.Max(3, (cYEnd - cYStart) / 10);
-
-                for (int py = cYStart; py <= cYEnd && py < h - 4 && composerHits < 4; py += cYStep)
+                catch { return false; }
+                finally
                 {
-                    int rowBase = py * w;
-                    for (int px = cXStart; px <= cXEnd && px < w - 4; px += cXStep)
-                    {
-                        int argb = Marshal.ReadInt32(pBits, (rowBase + px) * 4);
-                        int cr = (argb >> 16) & 0xFF;
-                        int cg = (argb >> 8) & 0xFF;
-                        int cb = argb & 0xFF;
-                        if (light ? (cr < 218 || cg < 218 || cb < 218) : (cr > 68 || cg > 70 || cb > 78))
-                        {
-                            if (++composerHits >= 4) break;
-                        }
-                    }
+                    ReleaseDC(IntPtr.Zero, screenDc);
                 }
-
-                if (composerHits < 4)
-                {
-                    composerMountedAtMs = 0;
-                    // Fallback for non-chat tabs (e.g. Settings) that lack a bottom composer
-                    return (elapsedMs - toolbarMountedAtMs) >= 520;
-                }
-
-                if (composerMountedAtMs <= 0)
-                    composerMountedAtMs = Math.Max(1, elapsedMs);
-
-                // 4. Wait ~90-130ms for center body hydration ('Good to see you...' greeting / chat transcript + model hydration)
-                // so text & icons never pop into an empty white canvas mid-slide!
-                int bodyHits = 0;
-                int bYStart = bT + (int)(visH * 0.16);
-                int bYEnd = Math.Max(bYStart + 16, cYStart - (int)Math.Round(20 * scale));
-                int bYStep = Math.Max(4, (bYEnd - bYStart) / 14);
-                for (int py = bYStart; py <= bYEnd && py < h - 4; py += bYStep)
-                {
-                    int rowBase = py * w;
-                    for (int px = cXStart; px <= cXEnd && px < w - 4; px += cXStep)
-                    {
-                        int argb = Marshal.ReadInt32(pBits, (rowBase + px) * 4);
-                        int cr = (argb >> 16) & 0xFF;
-                        int cg = (argb >> 8) & 0xFF;
-                        int cb = argb & 0xFF;
-                        if (light ? (cr < 215 || cg < 215 || cb < 215) : (cr > 72 || cg > 74 || cb > 82))
-                        {
-                            if (++bodyHits >= 4) return true;
-                        }
-                    }
-                }
-
-                return (elapsedMs - composerMountedAtMs) >= 240;
-            }
-            catch { return false; }
-            finally
-            {
-                if (oldObj != IntPtr.Zero && memDc != IntPtr.Zero) SelectObject(memDc, oldObj);
-                if (hDib != IntPtr.Zero) DeleteObject(hDib);
-                if (memDc != IntPtr.Zero) DeleteDC(memDc);
-                ReleaseDC(IntPtr.Zero, screenDc);
             }
         }
 
-        // Strict check for Antigravity's real main BrowserWindow (excludes Electron tray right-click menus, tooltips, notifications & hidden helpers!)
+        private static readonly object _probeScratchLock = new object();
+        private static IntPtr _probeMemDc = IntPtr.Zero;
+        private static IntPtr _probeDib = IntPtr.Zero;
+        private static IntPtr _probeOldObj = IntPtr.Zero;
+        private static IntPtr _probeBits = IntPtr.Zero;
+        private static int _probeCapW = 0;
+        private static int _probeCapH = 0;
+
+        private static bool EnsureProbeScratchLocked(IntPtr screenDc, int w, int h, out IntPtr memDc, out IntPtr pBits, out int stride)
+        {
+            if (_probeMemDc == IntPtr.Zero || _probeDib == IntPtr.Zero || _probeBits == IntPtr.Zero || w > _probeCapW || h > _probeCapH)
+            {
+                FreeProbeScratchLocked();
+                int allocW = Math.Max(w, 1600);
+                int allocH = Math.Max(h, 1000);
+                _probeMemDc = CreateCompatibleDC(screenDc);
+                var bmi = new BITMAPINFO();
+                bmi.bmiHeader.biSize = (uint)Marshal.SizeOf(typeof(BITMAPINFOHEADER));
+                bmi.bmiHeader.biWidth = allocW;
+                bmi.bmiHeader.biHeight = -allocH;
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = 0;
+                _probeDib = CreateDIBSection(screenDc, ref bmi, 0, out _probeBits, IntPtr.Zero, 0);
+                if (_probeMemDc == IntPtr.Zero || _probeDib == IntPtr.Zero || _probeBits == IntPtr.Zero)
+                {
+                    FreeProbeScratchLocked();
+                    memDc = IntPtr.Zero;
+                    pBits = IntPtr.Zero;
+                    stride = 0;
+                    return false;
+                }
+                _probeOldObj = SelectObject(_probeMemDc, _probeDib);
+                _probeCapW = allocW;
+                _probeCapH = allocH;
+            }
+            memDc = _probeMemDc;
+            pBits = _probeBits;
+            stride = _probeCapW;
+            return true;
+        }
+
+        private static void FreeProbeScratchLocked()
+        {
+            if (_probeMemDc != IntPtr.Zero)
+            {
+                if (_probeOldObj != IntPtr.Zero) SelectObject(_probeMemDc, _probeOldObj);
+                if (_probeDib != IntPtr.Zero) DeleteObject(_probeDib);
+                DeleteDC(_probeMemDc);
+            }
+            _probeMemDc = IntPtr.Zero;
+            _probeDib = IntPtr.Zero;
+            _probeOldObj = IntPtr.Zero;
+            _probeBits = IntPtr.Zero;
+            _probeCapW = 0;
+            _probeCapH = 0;
+        }
+
+        internal static void FreeProbeScratchBuffer()
+        {
+            lock (_probeScratchLock)
+            {
+                FreeProbeScratchLocked();
+            }
+        }
+
+        private static int Median3(int a, int b, int c)
+        {
+            if (a > b) { int t = a; a = b; b = t; }
+            if (b > c) { b = c; }
+            return a > b ? a : b;
+        }
+
+        private static void ReadPixelRgb(IntPtr pBits, int stride, int maxW, int maxH, int x, int y, out int r, out int g, out int b)
+        {
+            int cx = x < 0 ? 0 : (x >= maxW ? maxW - 1 : x);
+            int cy = y < 0 ? 0 : (y >= maxH ? maxH - 1 : y);
+            int argb = Marshal.ReadInt32(pBits, (cy * stride + cx) * 4);
+            r = (argb >> 16) & 0xFF;
+            g = (argb >> 8) & 0xFF;
+            b = argb & 0xFF;
+        }
+
+        // Full-resolution Desktop cold-boot & swapchain-resize readiness probe (theme-agnostic across Light & Dark Antigravity themes):
+        //   1. Reuses a cached DIBSection (zero 23MB per-poll page-fault churn; freed on curtain teardown)
+        //   2. 3-point median background reference + far-right/bottom swapchain gutter checks (catches 83%->100% black resize bars & #000000/#262626 boot frames)
+        //   3. Anti-border-spoof left toolbar scan (16..29 DIP, >=2 rows each containing background spacing; also rejects #F3F3F3 unhydrated shell)
+        //   4. Strictly scans MAIN RIGHT PANE (right of 0..270 DIP left sidebar!) across >=2 horizontal columns so left-sidebar rows NEVER lift _curtain onto an empty white center canvas before the greeting / chat body hydrates!
+        internal static bool ProbeDesktopColdWindowPainted(IntPtr hwnd, ref long toolbarMountedAtMs, long elapsedMs)
+        {
+            long dummyComposerAtMs = toolbarMountedAtMs;
+            return ProbeDesktopColdWindowPainted(hwnd, ref toolbarMountedAtMs, ref dummyComposerAtMs, elapsedMs, false);
+        }
+
+        internal static bool ProbeDesktopColdWindowPainted(IntPtr hwnd, ref long toolbarMountedAtMs, ref long composerMountedAtMs, long elapsedMs)
+        {
+            return ProbeDesktopColdWindowPainted(hwnd, ref toolbarMountedAtMs, ref composerMountedAtMs, elapsedMs, false);
+        }
+
+        internal static bool ProbeDesktopColdWindowPainted(IntPtr hwnd, ref long toolbarMountedAtMs, ref long composerMountedAtMs, long elapsedMs, bool isWarmResize)
+        {
+            if (hwnd == IntPtr.Zero || !IsWindow(hwnd)) return true;
+            RECT r;
+            if (!GetWindowRect(hwnd, out r)) return true;
+            int w = r.Right - r.Left;
+            int h = r.Bottom - r.Top;
+            if (w < 320 || h < 240) return false;
+
+            IntPtr hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            double scale = GetMonitorScale(hMon);
+            int bL, bT, bR, bB;
+            GetInvisibleBorders(hwnd, out bL, out bT, out bR, out bB);
+            int visW = w - bL - bR;
+            int visH = h - bT - bB;
+            if (visW < 280 || visH < 200) return false;
+
+            lock (_probeScratchLock)
+            {
+                IntPtr screenDc = GetDC(IntPtr.Zero);
+                if (screenDc == IntPtr.Zero) return true;
+                try
+                {
+                    IntPtr memDc, pBits;
+                    int stride;
+                    if (!EnsureProbeScratchLocked(screenDc, w, h, out memDc, out pBits, out stride))
+                        return false;
+
+                    if (!PrintWindow(hwnd, memDc, PW_RENDERFULLCONTENT))
+                        return false;
+
+                    // 1. 3-point median main-header, left-header & bottom canvas background + far-right/bottom swapchain gutter black checks
+                    int hdrY = Math.Min(h - 4, bT + Math.Max(8, (int)Math.Round(22 * scale)));
+                    int hr1, hg1, hb1, hr2, hg2, hb2, hr3, hg3, hb3;
+                    ReadPixelRgb(pBits, stride, w, h, bL + (int)(visW * 0.46), hdrY, out hr1, out hg1, out hb1);
+                    ReadPixelRgb(pBits, stride, w, h, bL + (int)(visW * 0.52), hdrY, out hr2, out hg2, out hb2);
+                    ReadPixelRgb(pBits, stride, w, h, bL + (int)(visW * 0.58), hdrY, out hr3, out hg3, out hb3);
+                    int hr = Median3(hr1, hr2, hr3);
+                    int hg = Median3(hg1, hg2, hg3);
+                    int hb = Median3(hb1, hb2, hb3);
+
+                    // Local left-header 3-point median (above 16..29 DIP toolbar icons) so two-tone left-sidebar themes never stall Step 2!
+                    int lhdrY = Math.Min(h - 4, bT + Math.Max(4, (int)Math.Round(9 * scale)));
+                    int lhX1 = bL + Math.Min((int)(visW * 0.36), Math.Max(6, (int)Math.Round(24 * scale)));
+                    int lhX2 = bL + Math.Min((int)(visW * 0.36), Math.Max(12, (int)Math.Round(96 * scale)));
+                    int lhX3 = bL + Math.Min((int)(visW * 0.36), Math.Max(18, (int)Math.Round(168 * scale)));
+                    int lhr1, lhg1, lhb1, lhr2, lhg2, lhb2, lhr3, lhg3, lhb3;
+                    ReadPixelRgb(pBits, stride, w, h, lhX1, lhdrY, out lhr1, out lhg1, out lhb1);
+                    ReadPixelRgb(pBits, stride, w, h, lhX2, lhdrY, out lhr2, out lhg2, out lhb2);
+                    ReadPixelRgb(pBits, stride, w, h, lhX3, lhdrY, out lhr3, out lhg3, out lhb3);
+                    int lhr = Median3(lhr1, lhr2, lhr3);
+                    int lhg = Median3(lhg1, lhg2, lhg3);
+                    int lhb = Median3(lhb1, lhb2, lhb3);
+
+                    int btmY = Math.Min(h - 4, bT + visH - Math.Max(8, (int)Math.Round(12 * scale)));
+                    int br1, bg1, bb1, br2, bg2, bb2, br3, bg3, bb3;
+                    ReadPixelRgb(pBits, stride, w, h, bL + (int)(visW * 0.45), btmY, out br1, out bg1, out bb1);
+                    ReadPixelRgb(pBits, stride, w, h, bL + (int)(visW * 0.55), btmY, out br2, out bg2, out bb2);
+                    ReadPixelRgb(pBits, stride, w, h, bL + (int)(visW * 0.65), btmY, out br3, out bg3, out bb3);
+                    int bgr = Median3(br1, br2, br3);
+                    int bgg = Median3(bg1, bg2, bg3);
+                    int bgb = Median3(bb1, bb2, bb3);
+
+                    int btmBlackCount = ((br1 | bg1 | bb1) == 0 ? 1 : 0) +
+                                        ((br2 | bg2 | bb2) == 0 ? 1 : 0) +
+                                        ((br3 | bg3 | bb3) == 0 ? 1 : 0);
+
+                    // Far-right vertical swapchain gutter checks (below 34 DIP caption buttons, catches 83%->100% maximize black gutter!)
+                    int rightEdgeX = Math.Min(w - 4, bL + visW - Math.Max(8, (int)Math.Round(14 * scale)));
+                    int gr1, gg1, gb1, gr2, gg2, gb2, gr3, gg3, gb3;
+                    ReadPixelRgb(pBits, stride, w, h, rightEdgeX, bT + (int)(visH * 0.38), out gr1, out gg1, out gb1);
+                    ReadPixelRgb(pBits, stride, w, h, rightEdgeX, bT + (int)(visH * 0.72), out gr2, out gg2, out gb2);
+                    ReadPixelRgb(pBits, stride, w, h, bL + (int)(visW * 0.94), btmY, out gr3, out gg3, out gb3);
+                    bool rightGutterBlack = ((gr1 | gg1 | gb1) == 0 && (gr2 | gg2 | gb2) == 0) ||
+                                            ((gr2 | gg2 | gb2) == 0 && (gr3 | gg3 | gb3) == 0);
+
+                    if (((hr | hg | hb) == 0) ||
+                        ((lhr | lhg | lhb) == 0) ||
+                        btmBlackCount >= 2 ||
+                        rightGutterBlack ||
+                        (hr == 38 && hg == 38 && hb == 38 && bgr == 38 && bgg == 38 && bgb == 38))
+                    {
+                        toolbarMountedAtMs = 0;
+                        composerMountedAtMs = 0;
+                        return false;
+                    }
+
+                    // If an IDE/Editor window has a colored 22-DIP bottom status bar (e.g. #007ACC), avoid poisoning canvas background reference with status-bar color!
+                    int canvasBgR = bgr, canvasBgG = bgg, canvasBgB = bgb;
+                    if (Math.Abs(hr - bgr) + Math.Abs(hg - bgg) + Math.Abs(hb - bgb) > 85)
+                    {
+                        canvasBgR = hr;
+                        canvasBgG = hg;
+                        canvasBgB = hb;
+                    }
+
+                    // 2. Anti-border-spoof scan of React's LEFT workbench toolbar (x: 14..195 DIP, y: 16..29 DIP)
+                    // Requires >= 6 icon hits across >= 2 distinct rows AND >= 2 horizontally separated columns (>= 12 DIP apart), each row containing >= 4 background spacing pixels!
+                    int leftToolbarHits = 0;
+                    int toolbarRowsWithIcons = 0;
+                    int firstTbHitX = -1;
+                    bool hasDistinctToolbarCols = false;
+                    int minTbColSepPx = Math.Max(6, (int)Math.Round(12 * scale));
+                    int tbXMin = bL + Math.Max(8, (int)Math.Round(14 * scale));
+                    int tbXMax = bL + Math.Min((int)(visW * 0.40), (int)Math.Round(195 * scale));
+                    int tbXStep = Math.Max(2, (int)Math.Round(3 * scale));
+                    int tbYMin = bT + Math.Max(8, (int)Math.Round(16 * scale));
+                    int tbYMax = Math.Min(h - 4, bT + (int)Math.Round(29 * scale));
+                    int tbYStep = Math.Max(2, (int)Math.Round(2 * scale));
+
+                    for (int py = tbYMin; py <= tbYMax; py += tbYStep)
+                    {
+                        int rowBase = py * stride;
+                        int rowHits = 0;
+                        int rowBg = 0;
+                        int rowFirstX = -1;
+                        int rowLastX = -1;
+                        for (int px = tbXMin; px <= tbXMax; px += tbXStep)
+                        {
+                            int argb = Marshal.ReadInt32(pBits, (rowBase + px) * 4);
+                            int cr = (argb >> 16) & 0xFF;
+                            int cg = (argb >> 8) & 0xFF;
+                            int cb = argb & 0xFF;
+                            int diffLocal = Math.Abs(cr - lhr) + Math.Abs(cg - lhg) + Math.Abs(cb - lhb);
+                            if (diffLocal >= 85)
+                            {
+                                rowHits++;
+                                if (rowFirstX < 0) rowFirstX = px;
+                                rowLastX = px;
+                            }
+                            else if (diffLocal <= 34)
+                            {
+                                rowBg++;
+                            }
+                        }
+                        if (rowHits > 0 && rowBg >= 4)
+                        {
+                            toolbarRowsWithIcons++;
+                            leftToolbarHits += rowHits;
+                            if (firstTbHitX < 0) firstTbHitX = rowFirstX;
+                            if (!hasDistinctToolbarCols && firstTbHitX >= 0 &&
+                                (Math.Abs(rowLastX - firstTbHitX) >= minTbColSepPx || Math.Abs(rowFirstX - firstTbHitX) >= minTbColSepPx))
+                            {
+                                hasDistinctToolbarCols = true;
+                            }
+                            if (leftToolbarHits >= 6 && toolbarRowsWithIcons >= 2 && hasDistinctToolbarCols)
+                                break;
+                        }
+                    }
+
+                    if (leftToolbarHits < 6 || toolbarRowsWithIcons < 2 || !hasDistinctToolbarCols)
+                    {
+                        toolbarMountedAtMs = 0;
+                        composerMountedAtMs = 0;
+                        return false;
+                    }
+
+                    if (toolbarMountedAtMs <= 0)
+                        toolbarMountedAtMs = Math.Max(1, elapsedMs);
+
+                    // 3. Fine 3-DIP vertical scan of bottom composer card/borders/icons (strictly in main right pane, extending near right edge on Win+Right 768 DIP!)
+                    int mainXStart = bL + Math.Min((int)(visW * 0.45), Math.Max((int)(visW * 0.22), (int)Math.Round(302 * scale)));
+                    int rightScanEnd = bL + Math.Min(visW - Math.Max(8, (int)Math.Round(22 * scale)), Math.Max((int)(visW * 0.88), visW - (int)Math.Round(36 * scale)));
+                    int composerHits = 0;
+                    int cXStart = Math.Max(mainXStart, bL + (int)(visW * 0.24));
+                    int cXEnd = Math.Max(cXStart + 16, rightScanEnd);
+                    int cXStep = Math.Max(5, (int)Math.Round(9 * scale));
+                    int cYStart = Math.Max(tbYMax + 12, bT + visH - (int)Math.Round(152 * scale));
+                    int cYEnd = Math.Max(cYStart + 8, bT + visH - (int)Math.Round(20 * scale));
+                    int cYStep = Math.Max(2, (int)Math.Round(3 * scale));
+
+                    for (int py = cYStart; py <= cYEnd && py < h - 4 && composerHits < 12; py += cYStep)
+                    {
+                        int rowBase = py * stride;
+                        for (int px = cXStart; px <= cXEnd && px < w - 4; px += cXStep)
+                        {
+                            int argb = Marshal.ReadInt32(pBits, (rowBase + px) * 4);
+                            int cr = (argb >> 16) & 0xFF;
+                            int cg = (argb >> 8) & 0xFF;
+                            int cb = argb & 0xFF;
+                            if (Math.Abs(cr - canvasBgR) + Math.Abs(cg - canvasBgG) + Math.Abs(cb - canvasBgB) >= 52)
+                            {
+                                if (++composerHits >= 12) break;
+                            }
+                        }
+                    }
+
+                    if (composerHits >= 10)
+                    {
+                        if (composerMountedAtMs <= 0)
+                            composerMountedAtMs = Math.Max(1, elapsedMs);
+                    }
+                    else
+                    {
+                        composerMountedAtMs = 0;
+                    }
+
+                    // 4. Strictly scan the MAIN RIGHT PANE (x: mainXStart..rightScanEnd, completely excluding 0..270 DIP left conversation sidebar!)
+                    // Requires >=2 horizontally separated hit columns (>=18 DIP apart) so a 1px vertical sidebar divider can NEVER spoof main-pane hydration!
+                    bool maskCenterSplash = (composerHits < 10);
+                    int splashL = bL + (int)(visW * 0.48);
+                    int splashR = bL + (int)(visW * 0.62);
+                    int splashT = bT + (int)(visH * 0.41);
+                    int splashB = bT + (int)(visH * 0.59);
+
+                    int refR = (hr + canvasBgR) >> 1;
+                    int refG = (hg + canvasBgG) >> 1;
+                    int refB = (hb + canvasBgB) >> 1;
+
+                    int mainPaneHits = 0;
+                    int firstHitX = -1;
+                    bool hasDistinctMainCols = false;
+                    int minColSepPx = Math.Max(8, (int)Math.Round(18 * scale));
+
+                    int mainXEnd = Math.Max(mainXStart + 16, rightScanEnd);
+                    int mainXStep = Math.Max(6, (int)Math.Round(10 * scale));
+                    int mainYStart = bT + Math.Max(24, (int)Math.Round(56 * scale));
+                    int mainYEnd = Math.Max(mainYStart + 20, cYStart - (int)Math.Round(14 * scale));
+                    int mainYStep = Math.Max(6, (int)Math.Round(10 * scale));
+
+                    for (int py = mainYStart; py <= mainYEnd && py < h - 4 && mainPaneHits < 28; py += mainYStep)
+                    {
+                        int rowBase = py * stride;
+                        for (int px = mainXStart; px <= mainXEnd && px < w - 4; px += mainXStep)
+                        {
+                            if (maskCenterSplash && px >= splashL && px <= splashR && py >= splashT && py <= splashB)
+                                continue;
+
+                            int argb = Marshal.ReadInt32(pBits, (rowBase + px) * 4);
+                            int cr = (argb >> 16) & 0xFF;
+                            int cg = (argb >> 8) & 0xFF;
+                            int cb = argb & 0xFF;
+                            int diffRef = Math.Abs(cr - refR) + Math.Abs(cg - refG) + Math.Abs(cb - refB);
+                            int diffBtm = Math.Abs(cr - canvasBgR) + Math.Abs(cg - canvasBgG) + Math.Abs(cb - canvasBgB);
+                            if (diffRef >= 56 || diffBtm >= 58)
+                            {
+                                mainPaneHits++;
+                                if (firstHitX < 0) firstHitX = px;
+                                else if (!hasDistinctMainCols && Math.Abs(px - firstHitX) >= minColSepPx) hasDistinctMainCols = true;
+                                if (mainPaneHits >= 28 && hasDistinctMainCols) break;
+                            }
+                        }
+                    }
+
+                    // Fine 2.5-DIP main-pane greeting/top-message scan when bottom composer is mounted (catches short 3-6 char Chinese greetings on Frame 1!)
+                    if (composerHits >= 10 && (mainPaneHits < 6 || !hasDistinctMainCols))
+                    {
+                        int gXStart = Math.Max(mainXStart, bL + (int)(visW * 0.30));
+                        int gXEnd = bL + Math.Min(visW - Math.Max(12, (int)Math.Round(26 * scale)), Math.Max((int)(visW * 0.86), visW - (int)Math.Round(46 * scale)));
+                        int gYStart = Math.Max(mainYStart, bT + (int)(visH * 0.12));
+                        int gYEnd = Math.Min(mainYEnd, bT + (int)(visH * 0.72));
+                        int gStep = Math.Max(2, (int)Math.Round(2.5 * scale));
+                        for (int py = gYStart; py <= gYEnd && py < h - 4 && (mainPaneHits < 8 || !hasDistinctMainCols); py += gStep)
+                        {
+                            int rowBase = py * stride;
+                            for (int px = gXStart; px <= gXEnd && px < w - 4; px += gStep)
+                            {
+                                int argb = Marshal.ReadInt32(pBits, (rowBase + px) * 4);
+                                int cr = (argb >> 16) & 0xFF;
+                                int cg = (argb >> 8) & 0xFF;
+                                int cb = argb & 0xFF;
+                                if (Math.Abs(cr - refR) + Math.Abs(cg - refG) + Math.Abs(cb - refB) >= 48 ||
+                                    Math.Abs(cr - canvasBgR) + Math.Abs(cg - canvasBgG) + Math.Abs(cb - canvasBgB) >= 48)
+                                {
+                                    mainPaneHits++;
+                                    if (firstHitX < 0) firstHitX = px;
+                                    else if (!hasDistinctMainCols && Math.Abs(px - firstHitX) >= minColSepPx) hasDistinctMainCols = true;
+                                    if (mainPaneHits >= 8 && hasDistinctMainCols) break;
+                                }
+                            }
+                        }
+                    }
+
+                    long sinceToolbar = elapsedMs - toolbarMountedAtMs;
+                    if (isWarmResize && btmBlackCount == 0 && !rightGutterBlack)
+                    {
+                        // Already-hydrated warm un-minimized window: once swapchain resize frame has 0 black gutters & toolbar painted, never stall on an intentionally blank tab!
+                        if ((mainPaneHits >= 6 && hasDistinctMainCols) ||
+                            (composerHits >= 10 && sinceToolbar >= 35) ||
+                            sinceToolbar >= 90)
+                        {
+                            Volatile.Write(ref PerfTelemetry.LastColdProbeBranch, 5);
+                            return true;
+                        }
+                    }
+
+                    if (composerHits >= 10)
+                    {
+                        if (mainPaneHits >= 6 && hasDistinctMainCols)
+                        {
+                            Volatile.Write(ref PerfTelemetry.LastColdProbeBranch, 1);
+                            return true;
+                        }
+                        // Both left toolbar AND bottom composer are mounted (Stage 3->4 gap is ~80-100ms; never dead-wait 1250ms on sparse/empty tabs!)
+                        long sinceComposer = (composerMountedAtMs > 0) ? (elapsedMs - composerMountedAtMs) : 0;
+                        if (sinceComposer >= 105)
+                        {
+                            Volatile.Write(ref PerfTelemetry.LastColdProbeBranch, 2);
+                            return true;
+                        }
+                        return false;
+                    }
+
+                    // Non-chat pages (e.g. Settings / Extensions / centered Welcome cards) lack a bottom composer but render main-pane cards outside the center logo box
+                    if (mainPaneHits >= 12 && hasDistinctMainCols && sinceToolbar >= 80)
+                    {
+                        Volatile.Write(ref PerfTelemetry.LastColdProbeBranch, 3);
+                        return true;
+                    }
+
+                    // Empty-workspace failsafe after React workbench toolbar is already rendered (trimmed from 2400ms to 750ms)
+                    if (sinceToolbar >= 750)
+                    {
+                        Volatile.Write(ref PerfTelemetry.LastColdProbeBranch, 4);
+                        return true;
+                    }
+                    return false;
+                }
+                catch { return false; }
+                finally
+                {
+                    ReleaseDC(IntPtr.Zero, screenDc);
+                }
+            }
+        }
+
+        [ThreadStatic]
+        private static StringBuilder _procImgBuf;
+
+        // Ultra-fast <36us zero-allocation Win32 process image check (avoids System.Diagnostics.Process 25-90ms NtQuerySystemInformation OS-wide snapshot!)
+        internal static bool IsAntigravityProcessFast(uint pid)
+        {
+            if (pid == 0) return false;
+            IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (hProc == IntPtr.Zero) return false;
+            try
+            {
+                StringBuilder sb = _procImgBuf;
+                if (sb == null)
+                {
+                    sb = new StringBuilder(512);
+                    _procImgBuf = sb;
+                }
+                int cap = sb.Capacity;
+                if (!QueryFullProcessImageName(hProc, 0, sb, ref cap) || cap <= 0)
+                    return false;
+                string path = sb.ToString(0, cap);
+                return path.EndsWith(@"\Antigravity.exe", StringComparison.OrdinalIgnoreCase) ||
+                       path.EndsWith(@"/Antigravity.exe", StringComparison.OrdinalIgnoreCase) ||
+                       path.Equals("Antigravity.exe", StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
+            finally
+            {
+                CloseHandle(hProc);
+            }
+        }
+
+        // Strict check for Antigravity's real main BrowserWindow (excludes child controls, Electron tray menus, tooltips, notifications & hidden helpers!)
         internal static bool IsMainAppWindowStyle(IntPtr h)
         {
             if (h == IntPtr.Zero || !IsWindow(h)) return false;
+            int style = GetWindowLong(h, GWL_STYLE);
+            const int MAIN_BOX_MASK = WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
+            if ((style & WS_CHILD) != 0 || (style & MAIN_BOX_MASK) != MAIN_BOX_MASK) return false;
             if (GetWindow(h, GW_OWNER) != IntPtr.Zero) return false;
             if ((GetWindowLong(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0) return false;
-            const int MAIN_BOX_MASK = WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
-            return (GetWindowLong(h, GWL_STYLE) & MAIN_BOX_MASK) == MAIN_BOX_MASK;
+            return true;
+        }
+
+        internal static List<IntPtr> EnumerateLiveAntigravityMainWindows()
+        {
+            var list = new List<IntPtr>();
+            var agyPids = new Dictionary<uint, bool>();
+            var cls = new StringBuilder(64);
+            EnumWindows((hWnd, lParam) =>
+            {
+                if (!IsMainAppWindowStyle(hWnd)) return true;
+                cls.Length = 0;
+                GetClassName(hWnd, cls, cls.Capacity);
+                if (cls.Length != 18 || !cls.ToString().Equals("Chrome_WidgetWin_1", StringComparison.OrdinalIgnoreCase))
+                    return true;
+                uint pid;
+                GetWindowThreadProcessId(hWnd, out pid);
+                if (pid == 0) return true;
+                bool isAgy;
+                if (!agyPids.TryGetValue(pid, out isAgy))
+                {
+                    isAgy = IsAntigravityProcessFast(pid);
+                    agyPids[pid] = isAgy;
+                }
+                if (isAgy)
+                    list.Add(hWnd);
+                return true;
+            }, IntPtr.Zero);
+            return list;
+        }
+
+        internal static bool IsWindowParkedOffscreen(IntPtr h)
+        {
+            if (h == IntPtr.Zero) return false;
+            RECT r;
+            if (!GetWindowRect(h, out r)) return false;
+            return r.Left >= 24000 || r.Top >= 24000 || r.Right <= -24000 || r.Bottom <= -24000;
+        }
+
+        internal static bool HasOtherVisibleMainAntigravityWindow(IntPtr excludeHwnd)
+        {
+            List<IntPtr> all = EnumerateLiveAntigravityMainWindows();
+            for (int i = 0; i < all.Count; i++)
+            {
+                IntPtr h = all[i];
+                if (h != excludeHwnd && IsWindowVisible(h) && !IsIconic(h) && !IsWindowParkedOffscreen(h))
+                    return true;
+            }
+            return false;
+        }
+
+        internal static bool HasAnyVisibleMainAntigravityWindow()
+        {
+            return HasOtherVisibleMainAntigravityWindow(IntPtr.Zero);
+        }
+
+        internal static void FreeGdiBitmapDc(IntPtr memDc, IntPtr hBmp, IntPtr oldBmp)
+        {
+            try
+            {
+                if (memDc != IntPtr.Zero)
+                {
+                    if (oldBmp != IntPtr.Zero) SelectObject(memDc, oldBmp);
+                    if (hBmp != IntPtr.Zero) DeleteObject(hBmp);
+                    DeleteDC(memDc);
+                }
+                else if (hBmp != IntPtr.Zero)
+                {
+                    DeleteObject(hBmp);
+                }
+            }
+            catch { }
+        }
+
+        // Captures a desktop rectangle into a fresh 32-bpp DIBSection completely OFF the UI thread (~38-45ms DWM readback
+        // without blocking WinEventHook / WM_HOTKEY on the UI message loop for even 0.01ms!).
+        internal static bool CaptureScreenRegionOffThread(Rectangle rect, out IntPtr memDc, out IntPtr hBmp, out IntPtr oldBmp)
+        {
+            memDc = IntPtr.Zero;
+            hBmp = IntPtr.Zero;
+            oldBmp = IntPtr.Zero;
+            if (rect.Width <= 4 || rect.Height <= 4) return false;
+
+            IntPtr screenDc = GetDC(IntPtr.Zero);
+            if (screenDc == IntPtr.Zero) return false;
+            IntPtr dc = IntPtr.Zero;
+            IntPtr bmp = IntPtr.Zero;
+            IntPtr old = IntPtr.Zero;
+            try
+            {
+                dc = CreateCompatibleDC(screenDc);
+                if (dc == IntPtr.Zero) return false;
+                var bmi = new BITMAPINFO();
+                bmi.bmiHeader.biSize = (uint)Marshal.SizeOf(typeof(BITMAPINFOHEADER));
+                bmi.bmiHeader.biWidth = rect.Width;
+                bmi.bmiHeader.biHeight = -rect.Height;
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = 0;
+                IntPtr pBits;
+                bmp = CreateDIBSection(screenDc, ref bmi, 0, out pBits, IntPtr.Zero, 0);
+                if (bmp == IntPtr.Zero)
+                {
+                    FreeGdiBitmapDc(dc, IntPtr.Zero, IntPtr.Zero);
+                    return false;
+                }
+                old = SelectObject(dc, bmp);
+                if (!BitBlt(dc, 0, 0, rect.Width, rect.Height, screenDc, rect.Left, rect.Top, SRCCOPY))
+                {
+                    FreeGdiBitmapDc(dc, bmp, old);
+                    return false;
+                }
+                GdiFlush();
+                memDc = dc;
+                hBmp = bmp;
+                oldBmp = old;
+                return true;
+            }
+            catch
+            {
+                FreeGdiBitmapDc(dc, bmp, old);
+                memDc = IntPtr.Zero;
+                hBmp = IntPtr.Zero;
+                oldBmp = IntPtr.Zero;
+                return false;
+            }
+            finally
+            {
+                ReleaseDC(IntPtr.Zero, screenDc);
+            }
         }
 
         internal static bool IsValidAntigravityWindow(IntPtr ch)
@@ -1964,12 +2785,7 @@ namespace AntigravitySidebar
             if (!cls.ToString().Equals("Chrome_WidgetWin_1", StringComparison.OrdinalIgnoreCase)) return false;
             uint pid;
             GetWindowThreadProcessId(ch, out pid);
-            try
-            {
-                using (var p = Process.GetProcessById((int)pid))
-                    return p.ProcessName.Equals("Antigravity", StringComparison.OrdinalIgnoreCase);
-            }
-            catch { return false; }
+            return IsAntigravityProcessFast(pid);
         }
 
         internal static IntPtr FindAntigravityWindow(SavedState cached)
@@ -1981,28 +2797,31 @@ namespace AntigravitySidebar
                     return ch;
             }
 
-            var pids = new HashSet<uint>();
-            foreach (var p in Process.GetProcessesByName("Antigravity"))
-            {
-                try { pids.Add((uint)p.Id); } catch { }
-            }
-            if (pids.Count == 0) return IntPtr.Zero;
-
             IntPtr best = IntPtr.Zero;
             int bestScore = -1;
+            var agyPids = new Dictionary<uint, bool>();
+            var cls = new StringBuilder(64);
 
             EnumWindows((hWnd, lParam) =>
             {
-                uint pid;
-                GetWindowThreadProcessId(hWnd, out pid);
-                if (!pids.Contains(pid)) return true;
                 if (!IsMainAppWindowStyle(hWnd)) return true;
 
-                var cls = new StringBuilder(64);
+                cls.Length = 0;
                 GetClassName(hWnd, cls, cls.Capacity);
-                string clsStr = cls.ToString();
-                if (!clsStr.Equals("Chrome_WidgetWin_1", StringComparison.OrdinalIgnoreCase)) return true;
+                if (cls.Length != 18 || !cls.ToString().Equals("Chrome_WidgetWin_1", StringComparison.OrdinalIgnoreCase))
+                    return true;
                 if (GetWindowTextLength(hWnd) == 0) return true;
+
+                uint pid;
+                GetWindowThreadProcessId(hWnd, out pid);
+                if (pid == 0) return true;
+                bool isAgy;
+                if (!agyPids.TryGetValue(pid, out isAgy))
+                {
+                    isAgy = IsAntigravityProcessFast(pid);
+                    agyPids[pid] = isAgy;
+                }
+                if (!isAgy) return true;
 
                 RECT r;
                 GetWindowRect(hWnd, out r);
@@ -2026,14 +2845,16 @@ namespace AntigravitySidebar
         internal static IntPtr FindEmergingAntigravityWindow(HashSet<uint> knownPids, HashSet<IntPtr> rejectedHwnds)
         {
             IntPtr best = IntPtr.Zero;
+            var cls = new StringBuilder(64);
             EnumWindows((hWnd, lParam) =>
             {
                 if (rejectedHwnds != null && rejectedHwnds.Contains(hWnd)) return true;
                 if (!IsMainAppWindowStyle(hWnd)) return true;
 
-                var cls = new StringBuilder(64);
+                cls.Length = 0;
                 GetClassName(hWnd, cls, cls.Capacity);
-                if (!cls.ToString().Equals("Chrome_WidgetWin_1", StringComparison.OrdinalIgnoreCase)) return true;
+                if (cls.Length != 18 || !cls.ToString().Equals("Chrome_WidgetWin_1", StringComparison.OrdinalIgnoreCase))
+                    return true;
 
                 uint pid;
                 GetWindowThreadProcessId(hWnd, out pid);
@@ -2041,16 +2862,9 @@ namespace AntigravitySidebar
                 lock (knownPids) { known = knownPids.Contains(pid); }
                 if (!known)
                 {
-                    try
-                    {
-                        using (var p = Process.GetProcessById((int)pid))
-                        {
-                            if (!p.ProcessName.Equals("Antigravity", StringComparison.OrdinalIgnoreCase))
-                                return true;
-                            lock (knownPids) { knownPids.Add(pid); }
-                        }
-                    }
-                    catch { return true; }
+                    if (!IsAntigravityProcessFast(pid))
+                        return true;
+                    lock (knownPids) { knownPids.Add(pid); }
                 }
 
                 best = hWnd;
@@ -2198,7 +3012,7 @@ namespace AntigravitySidebar
                                 becameVisible = true;
                                 initSw.Restart();
                             }
-                            else if (initSw.ElapsedMilliseconds >= 85)
+                            else if (initSw.ElapsedMilliseconds >= 32)
                             {
                                 break;
                             }
@@ -2254,6 +3068,7 @@ namespace AntigravitySidebar
                     addedLayeredOut = false;
 
                     var paintSw = Stopwatch.StartNew();
+                    var probeIterSw = new Stopwatch();
                     long toolbarMountedAtMs = 0;
                     long composerMountedAtMs = 0;
                     int paintMaxMs = isFullColdElectronBoot ? 4500 : 3200;
@@ -2278,17 +3093,26 @@ namespace AntigravitySidebar
                         }
 
                         long pElapsed = paintSw.ElapsedMilliseconds;
-                        if (pElapsed >= 70 && ProbeColdWindowPainted(h, light, ref toolbarMountedAtMs, ref composerMountedAtMs, pElapsed))
+                        if (pElapsed >= 18)
                         {
-                            DwmFlush();
-                            Thread.Sleep(24);
-                            DwmFlush();
-                            break;
+                            probeIterSw.Restart();
+                            bool ready = ProbeColdWindowPainted(h, light, ref toolbarMountedAtMs, ref composerMountedAtMs, pElapsed);
+                            probeIterSw.Stop();
+                            if (ready)
+                            {
+                                FreeProbeScratchBuffer();
+                                DwmFlush();
+                                break;
+                            }
+                            Thread.Sleep(Math.Max(4, 18 - (int)probeIterSw.ElapsedMilliseconds));
                         }
-
-                        Thread.Sleep(20);
+                        else
+                        {
+                            Thread.Sleep(6);
+                        }
                     }
 
+                    Interlocked.Exchange(ref PerfTelemetry.LastSidebarColdLaunchTicks, sw.ElapsedTicks);
                     if (IsWindow(h)) return h;
                     found = IntPtr.Zero;
                 }
@@ -2314,6 +3138,14 @@ namespace AntigravitySidebar
             return 1.0;
         }
 
+        internal static int ComputeMaxSidebarOuterWidthPx(int workW, double scale)
+        {
+            int expectedVisW = Math.Max(
+                (int)Math.Round(MinWidthDip * scale),
+                Math.Min((int)Math.Round(MaxWidthDip * scale), (int)Math.Round(workW * (WidthPercent / 100.0))));
+            return expectedVisW + (int)Math.Round(32 * scale);
+        }
+
         internal static bool IsRectSidebarShaped(RECT rect, IntPtr hMon)
         {
             var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
@@ -2325,8 +3157,9 @@ namespace AntigravitySidebar
             int winW = rect.Right - rect.Left;
             int winH = rect.Bottom - rect.Top;
             int rightGap = Math.Abs(mi.rcWork.Right - rect.Right);
-            // Must be tall (>=65% of screen height) so short bottom-right tray popups are NEVER mistaken for a sidebar!
-            return (winW > 0) && (winW <= (int)(workW * 0.72)) && (winH >= (int)(workH * 0.65)) && (rightGap <= (int)(55 * scale));
+            int maxSidebarW = ComputeMaxSidebarOuterWidthPx(workW, scale);
+            // Tightly bounded to actual configured sidebar width (~35% / <= MaxWidthDip) so Win+Right 50% desktop snap is NEVER mistaken for a sidebar!
+            return (winW > 0) && (winW <= maxSidebarW) && (winH >= (int)(workH * 0.65)) && (rightGap <= (int)(55 * scale));
         }
 
         internal static bool IsRectOffscreenParked(RECT rect, IntPtr hMon)
@@ -2388,16 +3221,18 @@ namespace AntigravitySidebar
             catch { }
         }
 
-        // Strict validator for saving desktop NormalRect: must be genuinely on-screen AND substantially wider than sidebar!
+        // Strict validator for saving desktop NormalRect: must be genuinely on-screen AND wider than sidebar (supports Win+Right 50% snap even on 1280..1536 DIP monitors!)
         internal static bool IsPlausibleDesktopNormalRect(RECT rect, IntPtr hMon)
         {
             var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
             if (!GetMonitorInfo(hMon, ref mi)) return false;
 
             double scale = GetMonitorScale(hMon);
+            int workW = mi.rcWork.Right - mi.rcWork.Left;
             int w = rect.Right - rect.Left;
             int h = rect.Bottom - rect.Top;
-            int minDesktopW = (int)Math.Round(Math.Max(MaxWidthDip + 100, 760) * scale);
+            int maxSidebarW = ComputeMaxSidebarOuterWidthPx(workW, scale);
+            int minDesktopW = Math.Min((int)(workW * 0.80), maxSidebarW + (int)Math.Round(36 * scale));
             if (w < minDesktopW || h < (int)(360 * scale)) return false;
 
             // Reject off-screen parked windows!
@@ -2405,6 +3240,73 @@ namespace AntigravitySidebar
                 return false;
 
             return !IsRectSidebarShaped(rect, hMon);
+        }
+
+        // Detects >=98% full-workarea unmaximized/maximized outer rects (e.g. Electron's cold-boot 1536x928 workArea placeholder
+        // or -14,0,3082,1868 outer frame) so NormalRect never gets poisoned with pseudo-maximized bounds and Restore Down always works!
+        internal static bool IsPseudoMaximizedWorkAreaRect(RECT rect, IntPtr hMon)
+        {
+            var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+            if (!GetMonitorInfo(hMon, ref mi)) return false;
+            int workW = mi.rcWork.Right - mi.rcWork.Left;
+            int workH = mi.rcWork.Bottom - mi.rcWork.Top;
+            if (workW <= 0 || workH <= 0) return false;
+            int w = rect.Right - rect.Left;
+            int h = rect.Bottom - rect.Top;
+            return (w >= (int)(workW * 0.98)) && (h >= (int)(workH * 0.98));
+        }
+
+        internal static bool IsCleanDesktopNormalRect(RECT rect, IntPtr hMon)
+        {
+            return IsPlausibleDesktopNormalRect(rect, hMon) && !IsPseudoMaximizedWorkAreaRect(rect, hMon);
+        }
+
+        internal static IntPtr ResolveMonitorForRect(RECT rect, IntPtr fallbackMon)
+        {
+            if (rect.Right > rect.Left && rect.Bottom > rect.Top)
+            {
+                var mid = new POINT
+                {
+                    X = (rect.Left + rect.Right) / 2,
+                    Y = (rect.Top + rect.Bottom) / 2
+                };
+                IntPtr m = MonitorFromPoint(mid, MONITOR_DEFAULTTONEAREST);
+                if (m != IntPtr.Zero) return m;
+            }
+            return fallbackMon;
+        }
+
+        internal static bool IsCleanDesktopNormalRectOnOwnMonitor(RECT rect, IntPtr fallbackMon)
+        {
+            IntPtr ownMon = ResolveMonitorForRect(rect, fallbackMon);
+            return IsCleanDesktopNormalRect(rect, ownMon);
+        }
+
+        internal static void HealSavedStateIfPseudoMax(SavedState st)
+        {
+            if (st == null || !st.HasPlacement) return;
+            POINT refPt;
+            if (st.NormalRect.Right > st.NormalRect.Left)
+            {
+                refPt = new POINT
+                {
+                    X = (st.NormalRect.Left + st.NormalRect.Right) / 2,
+                    Y = (st.NormalRect.Top + st.NormalRect.Bottom) / 2
+                };
+            }
+            else
+            {
+                GetCursorPos(out refPt);
+            }
+            IntPtr hMon = MonitorFromPoint(refPt, MONITOR_DEFAULTTONEAREST);
+            bool pseudoMax = IsPseudoMaximizedWorkAreaRect(st.NormalRect, hMon);
+            if (pseudoMax || !IsPlausibleDesktopNormalRect(st.NormalRect, hMon))
+            {
+                if (pseudoMax && !st.WasMaximized)
+                    st.WasMaximized = true;
+                st.NormalRect = BuildDefaultNormalRect(hMon);
+                SaveState(st);
+            }
         }
 
         internal static void CaptureNormalPlacementIfNotSidebar(IntPtr hwnd, SavedState st)
@@ -2420,18 +3322,25 @@ namespace AntigravitySidebar
             {
                 st.HasPlacement = true;
                 st.WasMaximized = true;
-                if (IsPlausibleDesktopNormalRect(wp.rcNormalPosition, hMon))
+                if (IsCleanDesktopNormalRect(wp.rcNormalPosition, hMon))
                     st.NormalRect = wp.rcNormalPosition;
-                else if (!IsPlausibleDesktopNormalRect(st.NormalRect, hMon))
+                else if (!IsCleanDesktopNormalRectOnOwnMonitor(st.NormalRect, hMon))
                     st.NormalRect = BuildDefaultNormalRect(hMon);
             }
-            else if (IsPlausibleDesktopNormalRect(wp.rcNormalPosition, hMon))
+            else if (IsCleanDesktopNormalRect(wp.rcNormalPosition, hMon))
             {
                 st.HasPlacement = true;
                 st.WasMaximized = false;
                 st.NormalRect = wp.rcNormalPosition;
             }
-            else if (!st.HasPlacement || !IsPlausibleDesktopNormalRect(st.NormalRect, hMon))
+            else if (IsPseudoMaximizedWorkAreaRect(wp.rcNormalPosition, hMon))
+            {
+                st.HasPlacement = true;
+                st.WasMaximized = true;
+                if (!IsCleanDesktopNormalRectOnOwnMonitor(st.NormalRect, hMon))
+                    st.NormalRect = BuildDefaultNormalRect(hMon);
+            }
+            else if (!st.HasPlacement || !IsCleanDesktopNormalRectOnOwnMonitor(st.NormalRect, hMon))
             {
                 st.HasPlacement = true;
                 st.WasMaximized = true;
@@ -2476,6 +3385,431 @@ namespace AntigravitySidebar
                 wp.flags = WPF_RESTORETOMAXIMIZED;
             }
             SetWindowPlacement(hwnd, ref wp);
+        }
+
+        // Depth-aware top-level JSON property value locator (braceDepth == 1 && bracketDepth == 0):
+        // completely immune to nested objects (e.g. "displayBounds":{"x":0,...}), escaped strings, minified JSON, and float values!
+        private static bool TryFindTopLevelJsonValueSpan(string json, string key, out int valStart, out int valLen)
+        {
+            valStart = -1;
+            valLen = 0;
+            if (string.IsNullOrEmpty(json) || string.IsNullOrEmpty(key)) return false;
+
+            int n = json.Length;
+            int braceDepth = 0;
+            int bracketDepth = 0;
+            int i = 0;
+            while (i < n)
+            {
+                char c = json[i];
+                if (c == '"')
+                {
+                    int strStart = i + 1;
+                    i++;
+                    bool hasEscape = false;
+                    while (i < n)
+                    {
+                        if (json[i] == '\\') { hasEscape = true; i += 2; continue; }
+                        if (json[i] == '"') break;
+                        i++;
+                    }
+                    int strEnd = i;
+                    if (i < n) i++;
+
+                    if (braceDepth == 1 && bracketDepth == 0)
+                    {
+                        int ws = i;
+                        while (ws < n && char.IsWhiteSpace(json[ws])) ws++;
+                        if (ws < n && json[ws] == ':')
+                        {
+                            string propName = json.Substring(strStart, Math.Max(0, strEnd - strStart));
+                            if (!hasEscape && string.Equals(propName, key, StringComparison.Ordinal))
+                            {
+                                int vs = ws + 1;
+                                while (vs < n && char.IsWhiteSpace(json[vs])) vs++;
+                                if (vs >= n) return false;
+
+                                if (json[vs] == '"')
+                                {
+                                    int ve = vs + 1;
+                                    while (ve < n)
+                                    {
+                                        if (json[ve] == '\\') { ve += 2; continue; }
+                                        if (json[ve] == '"') { ve++; break; }
+                                        ve++;
+                                    }
+                                    valStart = vs;
+                                    valLen = ve - vs;
+                                    return valLen > 0;
+                                }
+                                if (json[vs] == '{' || json[vs] == '[')
+                                {
+                                    return false; // We only match scalar top-level primitives
+                                }
+                                int pe = vs;
+                                while (pe < n && json[pe] != ',' && json[pe] != '}' && json[pe] != ']' && !char.IsWhiteSpace(json[pe]))
+                                    pe++;
+                                valStart = vs;
+                                valLen = pe - vs;
+                                return valLen > 0;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if (c == '{') braceDepth++;
+                else if (c == '}') braceDepth--;
+                else if (c == '[') bracketDepth++;
+                else if (c == ']') bracketDepth--;
+                i++;
+            }
+            return false;
+        }
+
+        private static bool TryReadTopLevelJsonInt(string json, string key, out int val)
+        {
+            val = 0;
+            int vs, vl;
+            if (!TryFindTopLevelJsonValueSpan(json, key, out vs, out vl)) return false;
+            string tok = json.Substring(vs, vl);
+            if (int.TryParse(tok, NumberStyles.Integer, CultureInfo.InvariantCulture, out val))
+                return true;
+            double dv;
+            if (double.TryParse(tok, NumberStyles.Float, CultureInfo.InvariantCulture, out dv))
+            {
+                val = (int)Math.Round(dv, MidpointRounding.AwayFromZero);
+                return true;
+            }
+            return false;
+        }
+
+        private static bool TryReadTopLevelJsonBool(string json, string key, out bool val)
+        {
+            val = false;
+            int vs, vl;
+            if (!TryFindTopLevelJsonValueSpan(json, key, out vs, out vl)) return false;
+            string tok = json.Substring(vs, vl);
+            if (tok.Equals("true", StringComparison.OrdinalIgnoreCase)) { val = true; return true; }
+            if (tok.Equals("false", StringComparison.OrdinalIgnoreCase)) { val = false; return true; }
+            return false;
+        }
+
+        private static string ReplaceTopLevelJsonScalar(string json, string key, string newLiteral)
+        {
+            int vs, vl;
+            if (!TryFindTopLevelJsonValueSpan(json, key, out vs, out vl)) return json;
+            return json.Substring(0, vs) + newLiteral + json.Substring(vs + vl);
+        }
+
+        private static void ResolveMonitorForDipRect(int jx, int jy, int jw, int jh, IntPtr fallbackMon, out IntPtr bestMon, out RECT bestPxRect)
+        {
+            bool matched, mixed;
+            ResolveMonitorForDipRect(jx, jy, jw, jh, fallbackMon, out bestMon, out bestPxRect, out matched, out mixed);
+        }
+
+        private static void ResolveMonitorForDipRect(
+            int jx, int jy, int jw, int jh, IntPtr fallbackMon,
+            out IntPtr bestMon, out RECT bestPxRect, out bool matchedMonitor, out bool hasMixedDpi)
+        {
+            var monitors = new List<IntPtr>(4);
+            try
+            {
+                EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, (IntPtr hMon, IntPtr hdc, ref RECT rc, IntPtr data) =>
+                {
+                    monitors.Add(hMon);
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+
+            bestMon = fallbackMon;
+            double fbScale = Math.Max(1.0, GetMonitorScale(fallbackMon));
+            bestPxRect = new RECT
+            {
+                Left = (int)Math.Round(jx * fbScale, MidpointRounding.AwayFromZero),
+                Top = (int)Math.Round(jy * fbScale, MidpointRounding.AwayFromZero),
+                Right = (int)Math.Round((jx + jw) * fbScale, MidpointRounding.AwayFromZero),
+                Bottom = (int)Math.Round((jy + jh) * fbScale, MidpointRounding.AwayFromZero)
+            };
+
+            hasMixedDpi = false;
+            double firstSc = -1.0;
+            long bestArea = -1;
+            for (int i = 0; i < monitors.Count; i++)
+            {
+                IntPtr cand = monitors[i];
+                var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
+                if (!GetMonitorInfo(cand, ref mi)) continue;
+                double sc = Math.Max(1.0, GetMonitorScale(cand));
+                if (firstSc < 0.0) firstSc = sc;
+                else if (Math.Abs(sc - firstSc) > 0.01) hasMixedDpi = true;
+
+                var candPx = new RECT
+                {
+                    Left = (int)Math.Round(jx * sc, MidpointRounding.AwayFromZero),
+                    Top = (int)Math.Round(jy * sc, MidpointRounding.AwayFromZero),
+                    Right = (int)Math.Round((jx + jw) * sc, MidpointRounding.AwayFromZero),
+                    Bottom = (int)Math.Round((jy + jh) * sc, MidpointRounding.AwayFromZero)
+                };
+                int ixL = Math.Max(candPx.Left, mi.rcMonitor.Left);
+                int ixT = Math.Max(candPx.Top, mi.rcMonitor.Top);
+                int ixR = Math.Min(candPx.Right, mi.rcMonitor.Right);
+                int ixB = Math.Min(candPx.Bottom, mi.rcMonitor.Bottom);
+                if (ixR > ixL && ixB > ixT)
+                {
+                    long area = (long)(ixR - ixL) * (ixB - ixT);
+                    if (area > bestArea)
+                    {
+                        bestArea = area;
+                        bestMon = cand;
+                        bestPxRect = candPx;
+                    }
+                }
+            }
+            matchedMonitor = (bestArea > 0);
+        }
+
+        // Fast (<0.1ms) non-locking summary reader for %APPDATA%\Antigravity\window_state.json so cold-launch shielding
+        // knows Electron's persisted isMaximized intent BEFORE Electron's delayed async ShowWindow(SW_MAXIMIZE) runs!
+        internal static bool TryReadElectronWindowStateSummary(
+            IntPtr fallbackMon,
+            out bool hasMaxFlag,
+            out bool jsonIsMax,
+            out RECT jsonPxRect,
+            out bool jsonRectIsCleanNormal)
+        {
+            bool dummyPseudoMax;
+            return TryReadElectronWindowStateSummary(fallbackMon, out hasMaxFlag, out jsonIsMax, out jsonPxRect, out jsonRectIsCleanNormal, out dummyPseudoMax);
+        }
+
+        internal static bool TryReadElectronWindowStateSummary(
+            IntPtr fallbackMon,
+            out bool hasMaxFlag,
+            out bool jsonIsMax,
+            out RECT jsonPxRect,
+            out bool jsonRectIsCleanNormal,
+            out bool jsonRectIsPseudoMax)
+        {
+            hasMaxFlag = false;
+            jsonIsMax = false;
+            jsonPxRect = new RECT();
+            jsonRectIsCleanNormal = false;
+            jsonRectIsPseudoMax = false;
+            try
+            {
+                string wsPath = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    @"Antigravity\window_state.json");
+                if (!File.Exists(wsPath)) return false;
+
+                byte[] rawBytes;
+                using (var fs = new FileStream(wsPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                {
+                    int len = (int)fs.Length;
+                    if (len <= 2 || len > 1048576) return false;
+                    rawBytes = new byte[len];
+                    int read = 0;
+                    while (read < len)
+                    {
+                        int n = fs.Read(rawBytes, read, len - read);
+                        if (n <= 0) break;
+                        read += n;
+                    }
+                    if (read <= 2) return false;
+                }
+
+                int bomOff = (rawBytes.Length >= 3 && rawBytes[0] == 0xEF && rawBytes[1] == 0xBB && rawBytes[2] == 0xBF) ? 3 : 0;
+                string raw = Encoding.UTF8.GetString(rawBytes, bomOff, rawBytes.Length - bomOff);
+                if (string.IsNullOrEmpty(raw)) return false;
+
+                int jx, jy, jw, jh;
+                if (!TryReadTopLevelJsonInt(raw, "x", out jx) ||
+                    !TryReadTopLevelJsonInt(raw, "y", out jy) ||
+                    !TryReadTopLevelJsonInt(raw, "width", out jw) ||
+                    !TryReadTopLevelJsonInt(raw, "height", out jh))
+                {
+                    return false;
+                }
+
+                hasMaxFlag = TryReadTopLevelJsonBool(raw, "isMaximized", out jsonIsMax);
+                IntPtr jsonMon;
+                bool matchedMon, mixedDpi;
+                ResolveMonitorForDipRect(jx, jy, jw, jh, fallbackMon, out jsonMon, out jsonPxRect, out matchedMon, out mixedDpi);
+                bool mixedDpiWideSecondary = (!matchedMon && mixedDpi && jw >= Math.Max(MaxWidthDip + 80, 720) && jh >= 360);
+                jsonRectIsPseudoMax = !mixedDpiWideSecondary && IsPseudoMaximizedWorkAreaRect(jsonPxRect, jsonMon);
+                jsonRectIsCleanNormal = mixedDpiWideSecondary || IsCleanDesktopNormalRect(jsonPxRect, jsonMon);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // Heals %APPDATA%\Antigravity\window_state.json whenever sidebar mode polluted Electron's persisted normal bounds
+        // (e.g. width=537 sidebar outline, off-screen x=1548, or 1536x928 full-workarea pseudo-maximized bounds),
+        // while preserving multi-monitor coords, custom unmaximized desktop sizes, and nested JSON keys!
+        internal static void HealElectronWindowStateFile(SavedState st, bool forceResetIfUnmaximizedFromSidebar)
+        {
+            HealSavedStateIfPseudoMax(st);
+
+            string wsPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                @"Antigravity\window_state.json");
+
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                if (attempt > 0) Thread.Sleep(18 * attempt);
+                string tmpPath = null;
+                try
+                {
+                    if (!File.Exists(wsPath)) return;
+
+                    byte[] rawBytes;
+                    using (var fs = new FileStream(wsPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                    {
+                        int len = (int)fs.Length;
+                        if (len <= 2 || len > 1048576)
+                        {
+                            if (len == 0 && attempt < 2) continue; // torn concurrent write in progress
+                            return;
+                        }
+                        rawBytes = new byte[len];
+                        int read = 0;
+                        while (read < len)
+                        {
+                            int n = fs.Read(rawBytes, read, len - read);
+                            if (n <= 0) break;
+                            read += n;
+                        }
+                        if (read <= 2) continue;
+                    }
+
+                    bool hadUtf8Bom = (rawBytes.Length >= 3 && rawBytes[0] == 0xEF && rawBytes[1] == 0xBB && rawBytes[2] == 0xBF);
+                    int bomOff = hadUtf8Bom ? 3 : 0;
+                    string raw = Encoding.UTF8.GetString(rawBytes, bomOff, rawBytes.Length - bomOff);
+                    if (string.IsNullOrEmpty(raw)) continue;
+
+                    int jx, jy, jw, jh;
+                    if (!TryReadTopLevelJsonInt(raw, "x", out jx) ||
+                        !TryReadTopLevelJsonInt(raw, "y", out jy) ||
+                        !TryReadTopLevelJsonInt(raw, "width", out jw) ||
+                        !TryReadTopLevelJsonInt(raw, "height", out jh))
+                    {
+                        return;
+                    }
+
+                    bool jIsMax;
+                    bool hasMax = TryReadTopLevelJsonBool(raw, "isMaximized", out jIsMax);
+
+                    POINT savedRefPt;
+                    if (st != null && st.HasPlacement && st.NormalRect.Right > st.NormalRect.Left)
+                    {
+                        savedRefPt = new POINT
+                        {
+                            X = (st.NormalRect.Left + st.NormalRect.Right) / 2,
+                            Y = (st.NormalRect.Top + st.NormalRect.Bottom) / 2
+                        };
+                    }
+                    else
+                    {
+                        GetCursorPos(out savedRefPt);
+                    }
+
+                    IntPtr savedMon = MonitorFromPoint(savedRefPt, MONITOR_DEFAULTTONEAREST);
+                    IntPtr jsonMon;
+                    RECT jsonPxRect;
+                    bool matchedMon, mixedDpi;
+                    ResolveMonitorForDipRect(jx, jy, jw, jh, savedMon, out jsonMon, out jsonPxRect, out matchedMon, out mixedDpi);
+
+                    // Chromium ScreenWin virtual DIP coordinates on mixed-DPI positive secondary monitors (e.g. 200% primary + 100% right monitor):
+                    // sidebar/offscreen parked windows NEVER have desktop width >= Max(MaxWidthDip + 80, 720)!
+                    bool mixedDpiWideSecondary = (!matchedMon && mixedDpi && jw >= Math.Max(MaxWidthDip + 80, 720) && jh >= 360);
+                    bool isPseudoMax = !mixedDpiWideSecondary && IsPseudoMaximizedWorkAreaRect(jsonPxRect, jsonMon);
+                    bool badRect = !mixedDpiWideSecondary && (!IsPlausibleDesktopNormalRect(jsonPxRect, jsonMon) || isPseudoMax);
+                    bool wantMax = isPseudoMax || (st == null || !st.HasPlacement || st.WasMaximized);
+                    bool needMaxHeal = (forceResetIfUnmaximizedFromSidebar || isPseudoMax) && wantMax && hasMax && !jIsMax;
+
+                    if (!badRect && !needMaxHeal)
+                    {
+                        // Genuinely clean desktop window_state.json -> sync SavedState so user's custom desktop resize/unmaximize is remembered!
+                        if (st != null && !forceResetIfUnmaximizedFromSidebar && matchedMon)
+                        {
+                            bool nextMax = hasMax ? jIsMax : st.WasMaximized;
+                            bool changed = !st.HasPlacement ||
+                                           st.WasMaximized != nextMax ||
+                                           Math.Abs(st.NormalRect.Left - jsonPxRect.Left) > 4 ||
+                                           Math.Abs(st.NormalRect.Top - jsonPxRect.Top) > 4 ||
+                                           Math.Abs(st.NormalRect.Right - jsonPxRect.Right) > 4 ||
+                                           Math.Abs(st.NormalRect.Bottom - jsonPxRect.Bottom) > 4;
+                            if (changed)
+                            {
+                                st.HasPlacement = true;
+                                st.WasMaximized = nextMax;
+                                st.NormalRect = jsonPxRect;
+                                SaveState(st);
+                            }
+                        }
+
+                        if (!hadUtf8Bom)
+                            return;
+                    }
+
+                    double healScale = Math.Max(1.0, GetMonitorScale(savedMon));
+                    RECT cleanPx = (st != null && st.HasPlacement && IsCleanDesktopNormalRect(st.NormalRect, savedMon))
+                        ? st.NormalRect
+                        : BuildDefaultNormalRect(savedMon);
+
+                    string updated = raw;
+                    if (badRect)
+                    {
+                        int dx = (int)Math.Round(cleanPx.Left / healScale, MidpointRounding.AwayFromZero);
+                        int dy = (int)Math.Round(cleanPx.Top / healScale, MidpointRounding.AwayFromZero);
+                        int dr = (int)Math.Round(cleanPx.Right / healScale, MidpointRounding.AwayFromZero);
+                        int db = (int)Math.Round(cleanPx.Bottom / healScale, MidpointRounding.AwayFromZero);
+                        int dw = Math.Max(560, dr - dx);
+                        int dh = Math.Max(360, db - dy);
+
+                        updated = ReplaceTopLevelJsonScalar(updated, "x", dx.ToString(CultureInfo.InvariantCulture));
+                        updated = ReplaceTopLevelJsonScalar(updated, "y", dy.ToString(CultureInfo.InvariantCulture));
+                        updated = ReplaceTopLevelJsonScalar(updated, "width", dw.ToString(CultureInfo.InvariantCulture));
+                        updated = ReplaceTopLevelJsonScalar(updated, "height", dh.ToString(CultureInfo.InvariantCulture));
+                    }
+
+                    // Sidebar mode is never maximized: never clobber "isMaximized":true -> false when healing narrow normal bounds!
+                    if (hasMax && (needMaxHeal || (badRect && !jIsMax)))
+                    {
+                        bool targetMax = (badRect && jIsMax && !forceResetIfUnmaximizedFromSidebar) ? true : wantMax;
+                        updated = ReplaceTopLevelJsonScalar(updated, "isMaximized", targetMax ? "true" : "false");
+                    }
+                    else if (hasMax && badRect && jIsMax && st != null && !st.WasMaximized)
+                    {
+                        st.WasMaximized = true;
+                        SaveState(st);
+                    }
+
+                    if (hadUtf8Bom || !string.Equals(updated, raw, StringComparison.Ordinal))
+                    {
+                        tmpPath = wsPath + "." + Process.GetCurrentProcess().Id + "_" + Environment.TickCount + ".agy_tmp";
+                        File.WriteAllText(tmpPath, updated, new UTF8Encoding(false));
+                        if (!MoveFileEx(tmpPath, wsPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                        {
+                            File.Copy(tmpPath, wsPath, true);
+                        }
+                    }
+                    return;
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+                catch { return; }
+                finally
+                {
+                    if (tmpPath != null)
+                    {
+                        try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                    }
+                }
+            }
         }
 
         private static Form _focusBridgeForm;
@@ -2578,17 +3912,13 @@ namespace AntigravitySidebar
                 return false;
             }
 
-            // Check Windows' own D3D fullscreen notification state (3 = QUNS_RUNNING_D3D_FULL_SCREEN) or borderless full-monitor game window
-            int quns = 0;
-            try { SHQueryUserNotificationState(out quns); } catch { }
-            if (quns == 3) return true;
-
-            RECT r;
-            if (!GetWindowRect(fgHwnd, out r)) return false;
-            // Exclude desktop wallpaper hosts attached to Progman/WorkerW
+            // Fast <0.3us geometry & caption check BEFORE SHQueryUserNotificationState (~82us Shell IPC!)
             int style = GetWindowLong(fgHwnd, -16); // GWL_STYLE
             const int WS_CAPTION = 0x00C00000;
             if ((style & WS_CAPTION) != 0) return false; // Normal maximized apps with titlebar caption are NOT borderless fullscreen games!
+
+            RECT r;
+            if (!GetWindowRect(fgHwnd, out r)) return false;
             IntPtr hMon = MonitorFromWindow(fgHwnd, MONITOR_DEFAULTTONEAREST);
             var mi = new MONITORINFO { cbSize = Marshal.SizeOf(typeof(MONITORINFO)) };
             if (!GetMonitorInfo(hMon, ref mi)) return false;
@@ -2597,6 +3927,9 @@ namespace AntigravitySidebar
             if (r.Left <= mi.rcMonitor.Left && r.Top <= mi.rcMonitor.Top &&
                 r.Right >= mi.rcMonitor.Right && r.Bottom >= mi.rcMonitor.Bottom)
             {
+                int quns = 0;
+                try { SHQueryUserNotificationState(out quns); } catch { }
+                if (quns == 3) return true;
                 uint pid;
                 GetWindowThreadProcessId(fgHwnd, out pid);
                 if (pid == 0) return false;
@@ -2630,21 +3963,55 @@ namespace AntigravitySidebar
             return true;
         }
 
+        private static readonly object _saveStateLock = new object();
+        private static int _saveStateGen = 0;
+
         internal static void SaveState(SavedState st)
         {
+            if (st == null) return;
             try
             {
-                var sb = new StringBuilder();
-                sb.AppendLine("LastHwnd=" + st.LastHwnd);
-                sb.AppendLine("PrevFg=" + st.PrevFg);
-                sb.AppendLine("HasPlacement=" + (st.HasPlacement ? "1" : "0"));
-                sb.AppendLine("WasMaximized=" + (st.WasMaximized ? "1" : "0"));
-                sb.AppendLine("Rect=" + st.NormalRect.Left + "," + st.NormalRect.Top + "," + st.NormalRect.Right + "," + st.NormalRect.Bottom);
-                if (st.HasBorders)
-                    sb.AppendLine("Borders=" + st.BorderL + "," + st.BorderT + "," + st.BorderR + "," + st.BorderB);
-                File.WriteAllText(StateFile, sb.ToString(), Encoding.ASCII);
+                string payload = BuildSaveStatePayload(st);
+                lock (_saveStateLock)
+                {
+                    File.WriteAllText(StateFile, payload, Encoding.ASCII);
+                }
             }
             catch { }
+        }
+
+        internal static void SaveStateAsync(SavedState st)
+        {
+            if (st == null) return;
+            string payload = BuildSaveStatePayload(st);
+            int gen = Interlocked.Increment(ref _saveStateGen);
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                if (gen != Volatile.Read(ref _saveStateGen)) return;
+                try
+                {
+                    lock (_saveStateLock)
+                    {
+                        if (gen != Volatile.Read(ref _saveStateGen)) return;
+                        File.WriteAllText(StateFile, payload, Encoding.ASCII);
+                    }
+                }
+                catch { }
+            });
+        }
+
+        private static string BuildSaveStatePayload(SavedState st)
+        {
+            var sb = new StringBuilder(192);
+            sb.AppendLine("LastHwnd=" + st.LastHwnd);
+            sb.AppendLine("PrevFg=" + st.PrevFg);
+            sb.AppendLine("MinSidebarHwnd=" + st.MinSidebarHwnd);
+            sb.AppendLine("HasPlacement=" + (st.HasPlacement ? "1" : "0"));
+            sb.AppendLine("WasMaximized=" + (st.WasMaximized ? "1" : "0"));
+            sb.AppendLine("Rect=" + st.NormalRect.Left + "," + st.NormalRect.Top + "," + st.NormalRect.Right + "," + st.NormalRect.Bottom);
+            if (st.HasBorders)
+                sb.AppendLine("Borders=" + st.BorderL + "," + st.BorderT + "," + st.BorderR + "," + st.BorderB);
+            return sb.ToString();
         }
 
         internal static SavedState LoadState()
@@ -2661,6 +4028,7 @@ namespace AntigravitySidebar
                     string v = raw.Substring(eq + 1).Trim();
                     if (k == "LastHwnd") long.TryParse(v, out st.LastHwnd);
                     else if (k == "PrevFg") long.TryParse(v, out st.PrevFg);
+                    else if (k == "MinSidebarHwnd") long.TryParse(v, out st.MinSidebarHwnd);
                     else if (k == "HasPlacement") st.HasPlacement = (v == "1");
                     else if (k == "WasMaximized") st.WasMaximized = (v == "1");
                     else if (k == "Rect")
@@ -2719,6 +4087,10 @@ namespace AntigravitySidebar
         private readonly Color _textColor;
         private readonly Color _btnBg;
         private readonly Color _btnHoverBg;
+        private readonly Color _iconColor;
+        private readonly Color _iconHoverColor;
+        private readonly Color _iconHoverBg;
+        private readonly Color _pinActiveColor;
         private readonly Color _accentBg;
         private readonly Color _accentText;
         private readonly Font _font;
@@ -2737,9 +4109,17 @@ namespace AntigravitySidebar
         private int _winY = 0;
         private int _winW = 0;
         private int _winH = 0;
-        private Bitmap _cachedFrameBmp;
-        private int _cachedFrameW = 0;
-        private int _cachedFrameH = 0;
+        private IntPtr _dibDc = IntPtr.Zero;
+        private IntPtr _hDib = IntPtr.Zero;
+        private IntPtr _oldDibObj = IntPtr.Zero;
+        private IntPtr _pDibBits = IntPtr.Zero;
+        private Bitmap _dibWrapBmp;
+        private Graphics _dibWrapG;
+        private IntPtr _cachedFrameBytes = IntPtr.Zero;
+        private IntPtr _cachedBaseBytes = IntPtr.Zero;
+        private int _dibW = 0;
+        private int _dibH = 0;
+        private bool _baseLayerDirty = true;
         private bool _hasRenderedOnce = false;
         private bool _dirty = true;
 
@@ -2793,6 +4173,10 @@ namespace AntigravitySidebar
             _textColor = _light ? Color.FromArgb(52, 58, 68) : Color.FromArgb(232, 235, 240);
             _btnBg = _light ? Color.FromArgb(238, 240, 244) : Color.FromArgb(44, 47, 54);
             _btnHoverBg = _light ? Color.FromArgb(224, 229, 238) : Color.FromArgb(58, 62, 72);
+            _iconColor = _light ? Color.FromArgb(54, 65, 83) : Color.FromArgb(209, 213, 220);
+            _iconHoverColor = _light ? Color.FromArgb(30, 41, 57) : Color.FromArgb(243, 244, 246);
+            _iconHoverBg = _light ? Color.FromArgb(235, 238, 244) : Color.FromArgb(49, 52, 60);
+            _pinActiveColor = _light ? Color.FromArgb(63, 106, 228) : Color.FromArgb(130, 174, 252);
             _accentBg = _light ? Color.FromArgb(219, 234, 254) : Color.FromArgb(35, 70, 124);
             _accentText = _light ? Color.FromArgb(29, 78, 216) : Color.FromArgb(147, 197, 253);
 
@@ -2829,6 +4213,7 @@ namespace AntigravitySidebar
         {
             if (_isPinned == pinned) return;
             _isPinned = pinned;
+            _baseLayerDirty = true;
             if (Visible && _hasRenderedOnce) RenderLayered();
             else _dirty = true;
         }
@@ -2838,6 +4223,7 @@ namespace AntigravitySidebar
             _projects = projects ?? new List<ProjectEntry>();
             if (_activeProj >= _projects.Count) _activeProj = -1;
             _scrollOffset = 0;
+            _baseLayerDirty = true;
             if (Visible && _hasRenderedOnce) RenderLayered();
             else _dirty = true;
         }
@@ -2984,6 +4370,7 @@ namespace AntigravitySidebar
             if (found != _activeProj)
             {
                 _activeProj = found;
+                _baseLayerDirty = true;
                 if (redrawIfChanged && Visible && _hasRenderedOnce) RenderLayered();
                 else _dirty = true;
             }
@@ -2992,7 +4379,9 @@ namespace AntigravitySidebar
         public void ShowAt(int visLeft, int visTop, int visW, IntPtr zOrder)
         {
             int newVisW = Math.Max(220, visW);
-            bool needRender = !_hasRenderedOnce || _dirty || (newVisW != _visW);
+            bool sizeChanged = (newVisW != _visW);
+            if (sizeChanged) _baseLayerDirty = true;
+            bool needRender = !_hasRenderedOnce || _dirty || sizeChanged;
 
             _visW = newVisW;
             _winW = _visW + _padL + _padR;
@@ -3006,14 +4395,14 @@ namespace AntigravitySidebar
                 needRender = true;
             }
 
+            if (needRender)
+                RenderLayered();
+
             if (!Visible)
             {
                 Bounds = new Rectangle(_winX, _winY, _winW, _winH);
                 Show();
             }
-
-            if (needRender)
-                RenderLayered();
 
             Native.SetWindowPos(Handle, zOrder, _winX, _winY, _winW, _winH, Native.SWP_SHOWWINDOW | Native.SWP_NOACTIVATE);
         }
@@ -3032,6 +4421,7 @@ namespace AntigravitySidebar
                 _visW = Math.Max(220, visW);
                 _winW = _visW + _padL + _padR;
                 _winH = _bodyH + _padT;
+                _baseLayerDirty = true;
                 RenderLayered();
                 if (Visible)
                     Native.SetWindowPos(Handle, zOrder, _winX, _winY, _winW, _winH, Native.SWP_NOACTIVATE);
@@ -3212,14 +4602,63 @@ namespace AntigravitySidebar
             return path;
         }
 
-        private void EnsureCachedFrame()
+        private void ReleaseDibBuffers()
         {
-            if (_cachedFrameBmp != null && _cachedFrameW == _winW && _cachedFrameH == _winH) return;
-            if (_cachedFrameBmp != null) { _cachedFrameBmp.Dispose(); _cachedFrameBmp = null; }
-
-            var frame = new Bitmap(_winW, _winH, PixelFormat.Format32bppPArgb);
-            using (var g = Graphics.FromImage(frame))
+            if (_dibWrapG != null) { _dibWrapG.Dispose(); _dibWrapG = null; }
+            if (_dibWrapBmp != null) { _dibWrapBmp.Dispose(); _dibWrapBmp = null; }
+            if (_dibDc != IntPtr.Zero || _hDib != IntPtr.Zero)
             {
+                Native.FreeGdiBitmapDc(_dibDc, _hDib, _oldDibObj);
+                _dibDc = IntPtr.Zero;
+                _hDib = IntPtr.Zero;
+                _oldDibObj = IntPtr.Zero;
+                _pDibBits = IntPtr.Zero;
+            }
+            if (_cachedFrameBytes != IntPtr.Zero) { Marshal.FreeHGlobal(_cachedFrameBytes); _cachedFrameBytes = IntPtr.Zero; }
+            if (_cachedBaseBytes != IntPtr.Zero) { Marshal.FreeHGlobal(_cachedBaseBytes); _cachedBaseBytes = IntPtr.Zero; }
+            _dibW = 0;
+            _dibH = 0;
+        }
+
+        private bool EnsureDibAndCachedFrame()
+        {
+            if (_dibDc != IntPtr.Zero && _pDibBits != IntPtr.Zero && _dibW == _winW && _dibH == _winH &&
+                _cachedFrameBytes != IntPtr.Zero && _cachedBaseBytes != IntPtr.Zero && _dibWrapG != null)
+            {
+                return true;
+            }
+
+            ReleaseDibBuffers();
+
+            IntPtr screenDc = Native.GetDC(IntPtr.Zero);
+            if (screenDc == IntPtr.Zero) return false;
+            try
+            {
+                _dibDc = Native.CreateCompatibleDC(screenDc);
+                var bmi = new Native.BITMAPINFO();
+                bmi.bmiHeader.biSize = (uint)Marshal.SizeOf(typeof(Native.BITMAPINFOHEADER));
+                bmi.bmiHeader.biWidth = _winW;
+                bmi.bmiHeader.biHeight = -_winH; // top-down 32bpp PArgb
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = 0;
+
+                _hDib = Native.CreateDIBSection(screenDc, ref bmi, 0, out _pDibBits, IntPtr.Zero, 0);
+                if (_dibDc == IntPtr.Zero || _hDib == IntPtr.Zero || _pDibBits == IntPtr.Zero)
+                {
+                    ReleaseDibBuffers();
+                    return false;
+                }
+                _oldDibObj = Native.SelectObject(_dibDc, _hDib);
+                int byteLen = _winW * _winH * 4;
+                _cachedFrameBytes = Marshal.AllocHGlobal(byteLen);
+                _cachedBaseBytes = Marshal.AllocHGlobal(byteLen);
+                _dibWrapBmp = new Bitmap(_winW, _winH, _winW * 4, PixelFormat.Format32bppPArgb, _pDibBits);
+                _dibWrapG = Graphics.FromImage(_dibWrapBmp);
+                _dibW = _winW;
+                _dibH = _winH;
+
+                Graphics g = _dibWrapG;
                 g.Clear(Color.Transparent);
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.PixelOffsetMode = PixelOffsetMode.Half;
@@ -3273,28 +4712,38 @@ namespace AntigravitySidebar
                     float divY = body.Bottom - divH * 0.5f;
                     g.DrawLine(divPen, body.Left + _borderW, divY, body.Right - _borderW, divY);
                 }
-            }
+                g.ResetClip();
+                g.Flush(FlushIntention.Flush);
 
-            _cachedFrameBmp = frame;
-            _cachedFrameW = _winW;
-            _cachedFrameH = _winH;
+                Native.CopyMemory(_cachedFrameBytes, _pDibBits, (UIntPtr)byteLen);
+                _baseLayerDirty = true;
+                return true;
+            }
+            finally
+            {
+                Native.ReleaseDC(IntPtr.Zero, screenDc);
+            }
         }
 
+        // Zero-copy persistent DIBSection renderer (~82us hover frame, ZERO Bitmap.Clone, ZERO GetHbitmap, ZERO MeasureString on hover!)
         public void RenderLayered()
         {
             if (!IsHandleCreated || _winW <= 0 || _winH <= 0) return;
-            EnsureCachedFrame();
+            long t0 = Stopwatch.GetTimestamp();
+            if (!EnsureDibAndCachedFrame()) return;
 
-            using (var bmp = (Bitmap)_cachedFrameBmp.Clone())
-            using (var g = Graphics.FromImage(bmp))
+            int byteLen = _winW * _winH * 4;
+            Graphics g = _dibWrapG;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            float pillR = (float)(6.0 * _scale);
+            int textPadX = Math.Max(3, (int)Math.Round(5 * _scale));
+
+            if (_baseLayerDirty)
             {
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
-
+                Native.CopyMemory(_pDibBits, _cachedFrameBytes, (UIntPtr)byteLen);
                 RecalcLayout(g);
 
-                float pillR = (float)(6.0 * _scale);
-                int textPadX = Math.Max(3, (int)Math.Round(5 * _scale));
                 using (var centerFmt = BuildCenterFormat())
                 {
                     g.SetClip(_clipArea);
@@ -3304,8 +4753,7 @@ namespace AntigravitySidebar
                         if (r.Right < _clipArea.Left || r.Left > _clipArea.Right) continue;
 
                         bool isAct = (_activeProj == i);
-                        bool isHov = (_hoverProj == i);
-                        Color fill = isAct ? _accentBg : (isHov ? _btnHoverBg : _btnBg);
+                        Color fill = isAct ? _accentBg : _btnBg;
                         Color fg = isAct ? _accentText : _textColor;
 
                         using (var pPath = CreatePillPath(r, pillR))
@@ -3328,40 +4776,107 @@ namespace AntigravitySidebar
                         g.DrawLine(vPen, vDivX, _addRect.Top + (float)(3 * _scale), vDivX, _addRect.Bottom - (float)(3 * _scale));
                     }
 
-                    using (var aPath = CreatePillPath(_addRect, pillR))
-                    using (var aBr = new SolidBrush(_hoverAdd ? _btnHoverBg : _btnBg))
-                    {
-                        g.FillPath(aBr, aPath);
-                        DrawPlusIcon(g, _addRect, _textColor, _scale);
-                    }
+                    // Ghost toolbar action buttons (borderless at rest, matching Antigravity's native Lucide header bar)
+                    DrawPlusIcon(g, _addRect, _iconColor, _scale);
+                    DrawSettingsIcon(g, _settingsRect, _iconColor, _scale);
+                    DrawPinIcon(g, _pinRect, _isPinned ? _pinActiveColor : _iconColor, _isPinned, _scale);
+                }
+                g.Flush(FlushIntention.Flush);
+                Native.CopyMemory(_cachedBaseBytes, _pDibBits, (UIntPtr)byteLen);
+                _baseLayerDirty = false;
+            }
+            else
+            {
+                Native.CopyMemory(_pDibBits, _cachedBaseBytes, (UIntPtr)byteLen);
+            }
 
-                    using (var sPath = CreatePillPath(_settingsRect, pillR))
-                    using (var sBr = new SolidBrush(_hoverSettings ? _btnHoverBg : _btnBg))
+            // Delta hover overlay: redraw ONLY the single hovered pill/button onto clean _bgColor interior!
+            if (_hoverProj >= 0 && _hoverProj < _projects.Count && _hoverProj < _projRects.Count && _hoverProj != _activeProj)
+            {
+                Rectangle r = _projRects[_hoverProj];
+                if (r.Right >= _clipArea.Left && r.Left <= _clipArea.Right)
+                {
+                    g.SetClip(_clipArea);
+                    using (var bgBr = new SolidBrush(_bgColor))
                     {
-                        g.FillPath(sBr, sPath);
-                        DrawSettingsIcon(g, _settingsRect, _textColor, _scale);
+                        g.FillRectangle(bgBr, r.Left - 1, r.Top - 1, r.Width + 2, r.Height + 2);
                     }
-
-                    using (var pPath = CreatePillPath(_pinRect, pillR))
-                    using (var pBr = new SolidBrush(_isPinned ? _accentBg : (_hoverPin ? _btnHoverBg : _btnBg)))
+                    using (var pPath = CreatePillPath(r, pillR))
+                    using (var pBr = new SolidBrush(_btnHoverBg))
                     {
                         g.FillPath(pBr, pPath);
-                        DrawPinIcon(g, _pinRect, _isPinned ? _accentText : _textColor, _isPinned, _scale);
                     }
+                    var textRect = new RectangleF(r.Left + textPadX, r.Top, Math.Max(8, r.Width - textPadX * 2), r.Height);
+                    using (var centerFmt = BuildCenterFormat())
+                    using (var tBr = new SolidBrush(_textColor))
+                    {
+                        g.DrawString(_projects[_hoverProj].Label, _font, tBr, textRect, centerFmt);
+                    }
+                    g.ResetClip();
                 }
-
-                PushBitmapToLayeredWindow(bmp);
-                _hasRenderedOnce = true;
-                _dirty = false;
             }
+            else if (_hoverAdd)
+            {
+                using (var bgBr = new SolidBrush(_bgColor))
+                    g.FillRectangle(bgBr, _addRect.Left - 1, _addRect.Top - 1, _addRect.Width + 2, _addRect.Height + 2);
+                using (var aPath = CreatePillPath(_addRect, pillR))
+                using (var aBr = new SolidBrush(_iconHoverBg))
+                {
+                    g.FillPath(aBr, aPath);
+                    DrawPlusIcon(g, _addRect, _iconHoverColor, _scale);
+                }
+            }
+            else if (_hoverSettings)
+            {
+                using (var bgBr = new SolidBrush(_bgColor))
+                    g.FillRectangle(bgBr, _settingsRect.Left - 1, _settingsRect.Top - 1, _settingsRect.Width + 2, _settingsRect.Height + 2);
+                using (var sPath = CreatePillPath(_settingsRect, pillR))
+                using (var sBr = new SolidBrush(_iconHoverBg))
+                {
+                    g.FillPath(sBr, sPath);
+                    DrawSettingsIcon(g, _settingsRect, _iconHoverColor, _scale);
+                }
+            }
+            else if (_hoverPin)
+            {
+                using (var bgBr = new SolidBrush(_bgColor))
+                    g.FillRectangle(bgBr, _pinRect.Left - 1, _pinRect.Top - 1, _pinRect.Width + 2, _pinRect.Height + 2);
+                using (var pPath = CreatePillPath(_pinRect, pillR))
+                using (var pBr = new SolidBrush(_isPinned ? _accentBg : _iconHoverBg))
+                {
+                    g.FillPath(pBr, pPath);
+                    DrawPinIcon(g, _pinRect, _isPinned ? _pinActiveColor : _iconHoverColor, _isPinned, _scale);
+                }
+            }
+
+            g.Flush(FlushIntention.Flush);
+            PushDibToLayeredWindow();
+            _hasRenderedOnce = true;
+            _dirty = false;
+            Interlocked.Exchange(ref Native.PerfTelemetry.LastBarRenderTicks, Stopwatch.GetTimestamp() - t0);
+            Interlocked.Increment(ref Native.PerfTelemetry.BarRenderCount);
+        }
+
+        private static PointF RotateVec(float x, float y, double rad)
+        {
+            float c = (float)Math.Cos(rad);
+            float s = (float)Math.Sin(rad);
+            return new PointF(x * c - y * s, x * s + y * c);
         }
 
         private static void DrawPlusIcon(Graphics g, Rectangle rect, Color color, double scale)
         {
-            float cx = rect.Left + rect.Width * 0.5f;
-            float cy = rect.Top + rect.Height * 0.5f;
-            float arm = (float)(4.6 * scale);
-            float pw = Math.Max(1.3f, (float)(1.55 * scale));
+            float s = (float)scale;
+            float u = s * (16.0f / 24.0f);
+            float pw = Math.Max(1.15f, 1.13f * s);
+            float cx = (float)Math.Round(rect.Left + rect.Width * 0.5f);
+            float cy = (float)Math.Round(rect.Top + rect.Height * 0.5f);
+            if (pw < 1.6f)
+            {
+                cx = (float)Math.Floor(rect.Left + rect.Width * 0.5f) + 0.5f;
+                cy = (float)Math.Floor(rect.Top + rect.Height * 0.5f) + 0.5f;
+            }
+            float arm = 6.6f * u;
             using (var pen = new Pen(color, pw))
             {
                 pen.StartCap = LineCap.Round;
@@ -3373,30 +4888,52 @@ namespace AntigravitySidebar
 
         private static void DrawSettingsIcon(Graphics g, Rectangle rect, Color color, double scale)
         {
-            float cx = rect.Left + rect.Width * 0.5f;
-            float cy = rect.Top + rect.Height * 0.5f;
-            float s = (float)scale;
-            float ringR = 3.55f * s;
-            float innerR = 1.65f * s;
-            float toothIn = 3.9f * s;
-            float toothOut = 5.45f * s;
-            float ringW = Math.Max(1.25f, 1.45f * s);
-            float toothW = Math.Max(1.45f, 1.75f * s);
-
-            using (var ringPen = new Pen(color, ringW))
-            using (var toothPen = new Pen(color, toothW))
+            GraphicsState st = g.Save();
+            try
             {
-                toothPen.StartCap = LineCap.Round;
-                toothPen.EndCap = LineCap.Round;
-                for (int i = 0; i < 8; i++)
+                float s = (float)scale;
+                float u = s * (16.0f / 24.0f);
+                float pw = Math.Max(1.15f, 1.13f * s);
+                float cx = rect.Left + rect.Width * 0.5f;
+                float cy = rect.Top + rect.Height * 0.5f;
+
+                g.TranslateTransform(cx, cy);
+
+                // Single-contour 6-tooth Lucide 'settings' cog + r=3 center ring (16x16 DIP, viewBox 0 0 24 24)
+                using (var cog = new GraphicsPath())
                 {
-                    double ang = i * (Math.PI / 4.0);
-                    float dx = (float)Math.Cos(ang);
-                    float dy = (float)Math.Sin(ang);
-                    g.DrawLine(toothPen, cx + dx * toothIn, cy + dy * toothIn, cx + dx * toothOut, cy + dy * toothOut);
+                    float r2 = 2.0f * u;
+                    for (int k = 0; k < 6; k++)
+                    {
+                        float deg = k * 60f;
+                        double rad = deg * Math.PI / 180.0;
+
+                        PointF cLeft = RotateVec(-0.22f * u, -8.0f * u, rad);
+                        cog.AddArc(cLeft.X - r2, cLeft.Y - r2, r2 * 2f, r2 * 2f, 180f + deg, 90f);
+
+                        PointF cRight = RotateVec(0.22f * u, -8.0f * u, rad);
+                        cog.AddArc(cRight.X - r2, cRight.Y - r2, r2 * 2f, r2 * 2f, 270f + deg, 90f);
+
+                        PointF cVal1 = RotateVec(4.22f * u, -7.82f * u, rad);
+                        cog.AddArc(cVal1.X - r2, cVal1.Y - r2, r2 * 2f, r2 * 2f, 180f + deg, -60f);
+
+                        PointF cVal2 = RotateVec(4.662319f * u, -7.564627f * u, rad);
+                        cog.AddArc(cVal2.X - r2, cVal2.Y - r2, r2 * 2f, r2 * 2f, 120f + deg, -60f);
+                    }
+                    cog.CloseFigure();
+
+                    using (var pen = new Pen(color, pw))
+                    {
+                        pen.LineJoin = LineJoin.Round;
+                        g.DrawPath(pen, cog);
+                        float rInner = 3.0f * u;
+                        g.DrawEllipse(pen, -rInner, -rInner, rInner * 2f, rInner * 2f);
+                    }
                 }
-                g.DrawEllipse(ringPen, cx - ringR, cy - ringR, ringR * 2f, ringR * 2f);
-                g.DrawEllipse(ringPen, cx - innerR, cy - innerR, innerR * 2f, innerR * 2f);
+            }
+            finally
+            {
+                g.Restore(st);
             }
         }
 
@@ -3405,28 +4942,45 @@ namespace AntigravitySidebar
             GraphicsState st = g.Save();
             try
             {
+                float s = (float)scale;
+                float u = s * (16.0f / 24.0f);
+                float pw = Math.Max(1.15f, 1.13f * s);
                 float cx = rect.Left + rect.Width * 0.5f;
                 float cy = rect.Top + rect.Height * 0.5f;
-                float s = (float)scale;
 
                 g.TranslateTransform(cx, cy);
                 if (!pinned)
+                {
+                    g.TranslateTransform(-0.35f * u, 0.25f * u);
                     g.RotateTransform(38f);
+                }
 
-                float pw = Math.Max(1.25f, 1.42f * s);
+                float rCap = 1.25f * u;
+                float rNeckTop = 0.75f * u;
+                float rFlareIn = 1.80f * u;
+                float rSkirtOut = 1.50f * u;
+                float rBase = 0.85f * u;
+                float slopeDeg = 58f;
+                float capCx = 3.30f * u;
+                float capCy = -8.15f * u;
+                float neckX = 2.55f * u;
+                float skirtX = 6.35f * u;
+                float shoulderCy = 2.30f * u;
+                float baseY = 4.10f * u;
+
                 using (var body = new GraphicsPath())
                 {
-                    body.AddPolygon(new[]
-                    {
-                        new PointF(-2.0f * s, -5.0f * s),
-                        new PointF( 2.0f * s, -5.0f * s),
-                        new PointF( 2.3f * s, -1.5f * s),
-                        new PointF( 4.3f * s,  0.8f * s),
-                        new PointF( 4.3f * s,  1.3f * s),
-                        new PointF(-4.3f * s,  1.3f * s),
-                        new PointF(-4.3f * s,  0.8f * s),
-                        new PointF(-2.3f * s, -1.5f * s)
-                    });
+                    body.AddArc(-capCx - rCap, capCy - rCap, rCap * 2f, rCap * 2f, 90f, 180f);
+                    body.AddArc( capCx - rCap, capCy - rCap, rCap * 2f, rCap * 2f, 270f, 180f);
+                    body.AddArc( neckX, -6.90f * u, rNeckTop * 2f, rNeckTop * 2f, 270f, -90f);
+                    body.AddArc( neckX, -1.90f * u - rFlareIn, rFlareIn * 2f, rFlareIn * 2f, 180f, -slopeDeg);
+                    body.AddArc( skirtX - rSkirtOut * 2f, shoulderCy - rSkirtOut, rSkirtOut * 2f, rSkirtOut * 2f, -slopeDeg, slopeDeg);
+                    body.AddArc( skirtX - rBase * 2f, baseY - rBase * 2f, rBase * 2f, rBase * 2f, 0f, 90f);
+                    body.AddArc(-skirtX, baseY - rBase * 2f, rBase * 2f, rBase * 2f, 90f, 90f);
+                    body.AddArc(-skirtX, shoulderCy - rSkirtOut, rSkirtOut * 2f, rSkirtOut * 2f, 180f, slopeDeg);
+                    body.AddArc(-neckX - rFlareIn * 2f, -1.90f * u - rFlareIn, rFlareIn * 2f, rFlareIn * 2f, slopeDeg, -slopeDeg);
+                    body.AddArc(-neckX - rNeckTop * 2f, -6.90f * u, rNeckTop * 2f, rNeckTop * 2f, 0f, -90f);
+                    body.CloseFigure();
 
                     if (pinned)
                     {
@@ -3441,12 +4995,8 @@ namespace AntigravitySidebar
                         pen.LineJoin = LineJoin.Round;
                         pen.StartCap = LineCap.Round;
                         pen.EndCap = LineCap.Round;
-                        // Top thumbtack cap bar
-                        g.DrawLine(pen, -3.3f * s, -5.1f * s, 3.3f * s, -5.1f * s);
-                        // Tapered thumbtack body & lower flange
                         g.DrawPath(pen, body);
-                        // Needle stem
-                        g.DrawLine(pen, 0f, 1.4f * s, 0f, pinned ? 5.6f * s : 6.1f * s);
+                        g.DrawLine(pen, 0f, baseY + 0.10f * u, 0f, 9.60f * u);
                     }
                 }
             }
@@ -3456,17 +5006,12 @@ namespace AntigravitySidebar
             }
         }
 
-        private void PushBitmapToLayeredWindow(Bitmap bmp)
+        private void PushDibToLayeredWindow()
         {
+            if (_dibDc == IntPtr.Zero) return;
             IntPtr screenDc = Native.GetDC(IntPtr.Zero);
-            IntPtr memDc = Native.CreateCompatibleDC(screenDc);
-            IntPtr hBitmap = IntPtr.Zero;
-            IntPtr oldBitmap = IntPtr.Zero;
             try
             {
-                hBitmap = bmp.GetHbitmap(Color.FromArgb(0));
-                oldBitmap = Native.SelectObject(memDc, hBitmap);
-
                 var size = new Native.SIZE { cx = _winW, cy = _winH };
                 var srcPt = new Native.POINT { X = 0, Y = 0 };
                 var dstPt = new Native.POINT { X = _winX, Y = _winY };
@@ -3478,13 +5023,10 @@ namespace AntigravitySidebar
                     AlphaFormat = Native.AC_SRC_ALPHA
                 };
 
-                Native.UpdateLayeredWindow(Handle, screenDc, ref dstPt, ref size, memDc, ref srcPt, 0, ref blend, Native.ULW_ALPHA);
+                Native.UpdateLayeredWindow(Handle, screenDc, ref dstPt, ref size, _dibDc, ref srcPt, 0, ref blend, Native.ULW_ALPHA);
             }
             finally
             {
-                if (oldBitmap != IntPtr.Zero) Native.SelectObject(memDc, oldBitmap);
-                if (hBitmap != IntPtr.Zero) Native.DeleteObject(hBitmap);
-                if (memDc != IntPtr.Zero) Native.DeleteDC(memDc);
                 if (screenDc != IntPtr.Zero) Native.ReleaseDC(IntPtr.Zero, screenDc);
             }
         }
@@ -3494,8 +5036,13 @@ namespace AntigravitySidebar
             if (_maxScroll > 0)
             {
                 int step = (int)Math.Round(48 * _scale);
-                _scrollOffset = Math.Max(0, Math.Min(_maxScroll, _scrollOffset - Math.Sign(e.Delta) * step));
-                RenderLayered();
+                int nextScroll = Math.Max(0, Math.Min(_maxScroll, _scrollOffset - Math.Sign(e.Delta) * step));
+                if (nextScroll != _scrollOffset)
+                {
+                    _scrollOffset = nextScroll;
+                    _baseLayerDirty = true;
+                    RenderLayered();
+                }
             }
             base.OnMouseWheel(e);
         }
@@ -3594,8 +5141,12 @@ namespace AntigravitySidebar
                     base.OnMouseDown(e);
                     return;
                 }
-                _activeProj = -1;
-                RenderLayered();
+                if (_activeProj != -1)
+                {
+                    _activeProj = -1;
+                    _baseLayerDirty = true;
+                    RenderLayered();
+                }
                 if (NewConversationClicked != null) NewConversationClicked();
             }
             else if (_clipArea.Contains(e.Location))
@@ -3609,8 +5160,12 @@ namespace AntigravitySidebar
                 {
                     if (_projRects[i].Contains(e.Location))
                     {
-                        _activeProj = i;
-                        RenderLayered();
+                        if (_activeProj != i)
+                        {
+                            _activeProj = i;
+                            _baseLayerDirty = true;
+                            RenderLayered();
+                        }
                         if (ProjectClicked != null) ProjectClicked(_projects[i]);
                         break;
                     }
@@ -3623,7 +5178,7 @@ namespace AntigravitySidebar
         {
             if (disposing)
             {
-                if (_cachedFrameBmp != null) { _cachedFrameBmp.Dispose(); _cachedFrameBmp = null; }
+                ReleaseDibBuffers();
                 _toolTip.Dispose();
                 _font.Dispose();
                 _boldFont.Dispose();
@@ -3651,10 +5206,143 @@ namespace AntigravitySidebar
         }
     }
 
-    // --- Tier-1 Zero-Modal Direct SPA Router + Tier-2 Hardware-Curtained Bilingual UIA Modal Fallback ---
-    // Kept in its own class so Program.Main() never loads UIAutomationClient.dll on fast F11 trigger (~25ms)!
+    // --- Native COM UIAutomationCore Interop (ZERO WPF / UIAutomationClient.dll / PresentationCore.dll dependency!) ---
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct UiaPoint
+    {
+        public int x;
+        public int y;
+    }
+
+    [ComImport, Guid("30CBE57D-D9D0-452A-AB13-7AC5AC4825EE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IUIAutomation
+    {
+        int CompareElements(IUIAutomationElement el1, IUIAutomationElement el2);
+        int CompareRuntimeIds(IntPtr runtimeId1, IntPtr runtimeId2);
+        IUIAutomationElement GetRootElement();
+        IUIAutomationElement ElementFromHandle(IntPtr hwnd);
+        IUIAutomationElement ElementFromPoint(UiaPoint pt);
+        IUIAutomationElement GetFocusedElement();
+        IUIAutomationElement GetRootElementBuildCache(IUIAutomationCacheRequest cacheRequest);
+        IUIAutomationElement ElementFromHandleBuildCache(IntPtr hwnd, IUIAutomationCacheRequest cacheRequest);
+        IUIAutomationElement ElementFromPointBuildCache(UiaPoint pt, IUIAutomationCacheRequest cacheRequest);
+        IUIAutomationElement GetFocusedElementBuildCache(IUIAutomationCacheRequest cacheRequest);
+        IUIAutomationTreeWalker CreateTreeWalker(IUIAutomationCondition pCondition);
+        IUIAutomationTreeWalker ControlViewWalker { get; }
+        IUIAutomationTreeWalker ContentViewWalker { get; }
+        IUIAutomationTreeWalker RawViewWalker { get; }
+        IUIAutomationCondition RawViewCondition { get; }
+        IUIAutomationCondition ControlViewCondition { get; }
+        IUIAutomationCondition ContentViewCondition { get; }
+        IUIAutomationCacheRequest CreateCacheRequest();
+        IUIAutomationCondition CreateTrueCondition();
+        IUIAutomationCondition CreateFalseCondition();
+        IUIAutomationCondition CreatePropertyCondition(int propertyId, [In] ref object value);
+        IUIAutomationCondition CreatePropertyConditionEx(int propertyId, [In] ref object value, int flags);
+        IUIAutomationCondition CreateAndCondition(IUIAutomationCondition condition1, IUIAutomationCondition condition2);
+        IUIAutomationCondition CreateAndConditionFromArray(IntPtr conditions);
+        IUIAutomationCondition CreateAndConditionFromNativeArray(IntPtr conditions, int conditionCount);
+        IUIAutomationCondition CreateOrCondition(IUIAutomationCondition condition1, IUIAutomationCondition condition2);
+    }
+
+    [ComImport, Guid("D22108AA-8AC5-49A5-837B-37BBB3D7591E"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IUIAutomationElement
+    {
+        void SetFocus();
+        IntPtr GetRuntimeId();
+        IUIAutomationElement FindFirst(int scope, IUIAutomationCondition condition);
+        IUIAutomationElementArray FindAll(int scope, IUIAutomationCondition condition);
+        IUIAutomationElement FindFirstBuildCache(int scope, IUIAutomationCondition condition, IUIAutomationCacheRequest cacheRequest);
+        IUIAutomationElementArray FindAllBuildCache(int scope, IUIAutomationCondition condition, IUIAutomationCacheRequest cacheRequest);
+        IUIAutomationElement BuildUpdatedCache(IUIAutomationCacheRequest cacheRequest);
+        [return: MarshalAs(UnmanagedType.Struct)] object GetCurrentPropertyValue(int propertyId);
+        [return: MarshalAs(UnmanagedType.Struct)] object GetCurrentPropertyValueEx(int propertyId, int ignoreDefaultValue);
+        [return: MarshalAs(UnmanagedType.Struct)] object GetCachedPropertyValue(int propertyId);
+        [return: MarshalAs(UnmanagedType.Struct)] object GetCachedPropertyValueEx(int propertyId, int ignoreDefaultValue);
+        IntPtr GetCurrentPatternAs(int patternId, ref Guid riid);
+        IntPtr GetCachedPatternAs(int patternId, ref Guid riid);
+        [return: MarshalAs(UnmanagedType.IUnknown)] object GetCurrentPattern(int patternId);
+        [return: MarshalAs(UnmanagedType.IUnknown)] object GetCachedPattern(int patternId);
+        IUIAutomationElement GetCachedParent();
+        IUIAutomationElementArray GetCachedChildren();
+        int CurrentProcessId { get; }
+        int CurrentControlType { get; }
+        string CurrentLocalizedControlType { [return: MarshalAs(UnmanagedType.BStr)] get; }
+        string CurrentName { [return: MarshalAs(UnmanagedType.BStr)] get; }
+    }
+
+    [ComImport, Guid("14314595-B4BC-4055-95F2-58F2E42C9855"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IUIAutomationElementArray
+    {
+        int Length { get; }
+        IUIAutomationElement GetElement(int index);
+    }
+
+    [ComImport, Guid("352FFBA8-0973-437C-A61F-F64CAFD81DF9"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IUIAutomationCondition
+    {
+    }
+
+    [ComImport, Guid("B32A92B5-BC25-4078-9C08-D7EE95C48E03"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IUIAutomationCacheRequest
+    {
+        void AddProperty(int propertyId);
+        void AddPattern(int patternId);
+        IUIAutomationCacheRequest Clone();
+        int TreeScope { get; set; }
+        IUIAutomationCondition TreeFilter { get; set; }
+        int AutomationElementMode { get; set; }
+    }
+
+    [ComImport, Guid("4042C624-389C-4AFC-A630-9DF854A541FC"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IUIAutomationTreeWalker
+    {
+        IUIAutomationElement GetParentElement(IUIAutomationElement element);
+        IUIAutomationElement GetFirstChildElement(IUIAutomationElement element);
+        IUIAutomationElement GetLastChildElement(IUIAutomationElement element);
+        IUIAutomationElement GetNextSiblingElement(IUIAutomationElement element);
+        IUIAutomationElement GetPreviousSiblingElement(IUIAutomationElement element);
+        IUIAutomationElement NormalizeElement(IUIAutomationElement element);
+    }
+
+    [ComImport, Guid("FB377FBE-8EA6-46D5-9C73-6499642D3059"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IUIAutomationInvokePattern
+    {
+        void Invoke();
+    }
+
+    [ComImport, Guid("A94CD8B1-0844-4CD6-9D2D-640537AB39E9"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    internal interface IUIAutomationValuePattern
+    {
+        void SetValue([In, MarshalAs(UnmanagedType.BStr)] string val);
+        string CurrentValue { [return: MarshalAs(UnmanagedType.BStr)] get; }
+        int CurrentIsReadOnly { get; }
+        string CachedValue { [return: MarshalAs(UnmanagedType.BStr)] get; }
+        int CachedIsReadOnly { get; }
+    }
+
+    // --- Tier-0 O(1) Pre-Indexed Native COM Router (~55us!) + Tier-1 Scoped Bulk Cache (~6.8ms) + Tier-2 Hardware-Curtained Modal Fallback ---
     internal static class UiaProjectSwitcher
     {
+        private const int TreeScope_Children = 2;
+        private const int TreeScope_Descendants = 4;
+
+        private const int UIA_InvokePatternId = 10000;
+        private const int UIA_ValuePatternId = 10002;
+        private const int UIA_TextPatternId = 10014;
+
+        private const int UIA_ControlTypePropertyId = 30003;
+        private const int UIA_NamePropertyId = 30005;
+        private const int UIA_ValueValuePropertyId = 30045;
+
+        private const int UIA_ButtonControlTypeId = 50000;
+        private const int UIA_ComboBoxControlTypeId = 50003;
+        private const int UIA_EditControlTypeId = 50004;
+        private const int UIA_HyperlinkControlTypeId = 50005;
+        private const int UIA_ListItemControlTypeId = 50007;
+        private const int UIA_DocumentControlTypeId = 50030;
+        private const int UIA_WindowControlTypeId = 50032;
+
         private enum DirectSwitchResult
         {
             AlreadyActive = 0,
@@ -3664,7 +5352,8 @@ namespace AntigravitySidebar
 
         private struct SidebarLinkCandidate
         {
-            public AutomationElement Element;
+            public IUIAutomationElement Element;
+            public IUIAutomationInvokePattern InvokePat;
             public string Name;
             public string Url;
             public string ConvId;
@@ -3672,26 +5361,104 @@ namespace AntigravitySidebar
             public string OwnerProjectId;
         }
 
-        private static readonly Condition CondWindow = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Window);
-        private static readonly Condition CondDocument = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document);
-        private static readonly Condition CondHyperlink = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink);
-        private static readonly Condition CondListItem = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem);
-        private static readonly Condition CondComboBox = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ComboBox);
-        private static readonly Condition CondEdit = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit);
-        private static readonly Condition CondWebDomProbe = new OrCondition(
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Hyperlink),
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Window));
-        private static readonly Condition CondSearchBtn = new AndCondition(
-            new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
-            new OrCondition(
-                new PropertyCondition(AutomationElement.NameProperty, "搜索对话"),
-                new PropertyCondition(AutomationElement.NameProperty, "Search Conversations")));
+        private sealed class HotSidebarIndex
+        {
+            public IntPtr Hwnd;
+            public IUIAutomationElement Root;
+            public IUIAutomationElement SidebarScope;
+            public IUIAutomationElement MainDoc;
+            public List<SidebarLinkCandidate> Candidates;
+            public Dictionary<string, int> IndexByConvId;
+            public string BreadcrumbProjId;
+        }
 
+        private static readonly object _uiaInitLock = new object();
+        private static IUIAutomation _uia;
+        private static IUIAutomationCondition _condWindow;
+        private static IUIAutomationCondition _condDocument;
+        private static IUIAutomationCondition _condHyperlink;
+        private static IUIAutomationCondition _condListItem;
+        private static IUIAutomationCondition _condComboBox;
+        private static IUIAutomationCondition _condEdit;
+        private static IUIAutomationCondition _condWebDomProbe;
+        private static IUIAutomationCondition _condSearchBtn;
+        private static IUIAutomationCacheRequest _linkCacheReq;
+        private static IUIAutomationCacheRequest _docCacheReq;
+        private static IUIAutomationCacheRequest _listItemCacheReq;
+        private static IUIAutomationCacheRequest _comboCacheReq;
+
+        private static HotSidebarIndex _hotIndex;
         private static int _warmUpInFlight = 0;
+        private static int _indexRefreshInFlight = 0;
         private static IntPtr _lastWarmedHwnd = IntPtr.Zero;
 
-        // Pre-warms Chromium's lazy Blink Accessibility Tree off the UI thread so pill clicks hit warm DOM in 0ms!
-        internal static void WarmUpAccessibilityAsync(IntPtr hwnd)
+        private static IUIAutomation EnsureUia()
+        {
+            if (_uia != null) return _uia;
+            lock (_uiaInitLock)
+            {
+                if (_uia != null) return _uia;
+                try
+                {
+                    Type comType = Type.GetTypeFromCLSID(new Guid("E22AD333-B25F-460C-83D0-0581107395C9"))
+                                ?? Type.GetTypeFromCLSID(new Guid("FF48DBA4-60EF-4201-AA87-54103EEF594E"));
+                    if (comType == null) return null;
+                    var inst = (IUIAutomation)Activator.CreateInstance(comType);
+
+                    object vWin = UIA_WindowControlTypeId;
+                    object vDoc = UIA_DocumentControlTypeId;
+                    object vLink = UIA_HyperlinkControlTypeId;
+                    object vItem = UIA_ListItemControlTypeId;
+                    object vCombo = UIA_ComboBoxControlTypeId;
+                    object vEdit = UIA_EditControlTypeId;
+                    object vBtn = UIA_ButtonControlTypeId;
+                    object vSearchZh = "搜索对话";
+                    object vSearchEn = "Search Conversations";
+
+                    _condWindow = inst.CreatePropertyCondition(UIA_ControlTypePropertyId, ref vWin);
+                    _condDocument = inst.CreatePropertyCondition(UIA_ControlTypePropertyId, ref vDoc);
+                    _condHyperlink = inst.CreatePropertyCondition(UIA_ControlTypePropertyId, ref vLink);
+                    _condListItem = inst.CreatePropertyCondition(UIA_ControlTypePropertyId, ref vItem);
+                    _condComboBox = inst.CreatePropertyCondition(UIA_ControlTypePropertyId, ref vCombo);
+                    _condEdit = inst.CreatePropertyCondition(UIA_ControlTypePropertyId, ref vEdit);
+                    _condWebDomProbe = inst.CreateOrCondition(_condHyperlink, _condWindow);
+
+                    IUIAutomationCondition cBtn = inst.CreatePropertyCondition(UIA_ControlTypePropertyId, ref vBtn);
+                    IUIAutomationCondition cZh = inst.CreatePropertyCondition(UIA_NamePropertyId, ref vSearchZh);
+                    IUIAutomationCondition cEn = inst.CreatePropertyCondition(UIA_NamePropertyId, ref vSearchEn);
+                    _condSearchBtn = inst.CreateAndCondition(cBtn, inst.CreateOrCondition(cZh, cEn));
+
+                    var linkReq = inst.CreateCacheRequest();
+                    linkReq.AddProperty(UIA_NamePropertyId);
+                    linkReq.AddProperty(UIA_ValueValuePropertyId);
+                    linkReq.AddPattern(UIA_InvokePatternId);
+                    _linkCacheReq = linkReq;
+
+                    var docReq = inst.CreateCacheRequest();
+                    docReq.AddProperty(UIA_NamePropertyId);
+                    docReq.AddProperty(UIA_ValueValuePropertyId);
+                    _docCacheReq = docReq;
+
+                    var itemReq = inst.CreateCacheRequest();
+                    itemReq.AddProperty(UIA_NamePropertyId);
+                    itemReq.AddPattern(UIA_InvokePatternId);
+                    _listItemCacheReq = itemReq;
+
+                    var comboReq = inst.CreateCacheRequest();
+                    comboReq.AddProperty(UIA_NamePropertyId);
+                    comboReq.AddPattern(UIA_ValuePatternId);
+                    comboReq.AddPattern(UIA_TextPatternId);
+                    _comboCacheReq = comboReq;
+
+                    _uia = inst;
+                }
+                catch { }
+                return _uia;
+            }
+        }
+
+        // Pre-warms Chromium's lazy Blink Accessibility Tree AND builds the O(1) ConvId -> InvokePattern hot table off the UI thread!
+        internal static void WarmUpAccessibilityAsync(IntPtr hwnd, bool trimIdleAfter = false)
         {
             if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd)) return;
             if (Interlocked.CompareExchange(ref _warmUpInFlight, 1, 0) != 0) return;
@@ -3699,7 +5466,11 @@ namespace AntigravitySidebar
             {
                 try
                 {
-                    EnsureWebAccessibilityReady(hwnd, 480);
+                    IUIAutomationElement root = EnsureWebAccessibilityReady(hwnd, 420);
+                    if (root != null)
+                        RebuildHotSidebarIndex(hwnd, root, forceFullRootDiscovery: false);
+                    if (trimIdleAfter)
+                        Native.TrimIdleMemory();
                 }
                 catch { }
                 finally
@@ -3709,19 +5480,134 @@ namespace AntigravitySidebar
             });
         }
 
-        private static AutomationElement EnsureWebAccessibilityReady(IntPtr hwnd, int maxWaitMs)
+        internal static void RefreshHotIndexAsync(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd)) return;
+            if (Interlocked.CompareExchange(ref _indexRefreshInFlight, 1, 0) != 0) return;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    HotSidebarIndex prev = Volatile.Read(ref _hotIndex);
+                    IUIAutomationElement root = (prev != null && prev.Hwnd == hwnd && prev.Root != null)
+                        ? prev.Root
+                        : EnsureWebAccessibilityReady(hwnd, 60);
+                    if (root != null)
+                        RebuildHotSidebarIndex(hwnd, root, forceFullRootDiscovery: false);
+                }
+                catch { }
+                finally
+                {
+                    Interlocked.Exchange(ref _indexRefreshInFlight, 0);
+                }
+            });
+        }
+
+        private static HotSidebarIndex RebuildHotSidebarIndex(IntPtr hwnd, IUIAutomationElement root, bool forceFullRootDiscovery)
+        {
+            IUIAutomation uia = EnsureUia();
+            if (uia == null || root == null || hwnd == IntPtr.Zero) return null;
+
+            HotSidebarIndex prev = Volatile.Read(ref _hotIndex);
+            IUIAutomationElement sidebarScope = (!forceFullRootDiscovery && prev != null && prev.Hwnd == hwnd) ? prev.SidebarScope : null;
+            IUIAutomationElement mainDoc = (!forceFullRootDiscovery && prev != null && prev.Hwnd == hwnd) ? prev.MainDoc : null;
+
+            IUIAutomationElementArray rawLinks = null;
+            if (sidebarScope != null)
+            {
+                rawLinks = SafeFindAllBuildCache(sidebarScope, _condHyperlink, _linkCacheReq);
+                if (rawLinks == null || rawLinks.Length == 0)
+                {
+                    sidebarScope = null;
+                    rawLinks = null;
+                }
+            }
+
+            if (rawLinks == null)
+            {
+                rawLinks = SafeFindAllBuildCache(root, _condHyperlink, _linkCacheReq);
+            }
+
+            string breadcrumbProjId;
+            IUIAutomationElement firstConvLinkEl;
+            int totalConvLinks;
+            Dictionary<string, int> byCid;
+            List<SidebarLinkCandidate> candidates = BuildSidebarCandidatesCached(rawLinks, out breadcrumbProjId, out firstConvLinkEl, out totalConvLinks, out byCid);
+
+            // Narrow future cache refreshes strictly to the left sidebar container (~30 nodes instead of 5,000+ chat transcript nodes!)
+            if (sidebarScope == null && firstConvLinkEl != null && totalConvLinks > 0 && rawLinks != null)
+            {
+                try
+                {
+                    IUIAutomationTreeWalker walker = uia.ControlViewWalker;
+                    IUIAutomationElement cur = firstConvLinkEl;
+                    int rawTotal = rawLinks.Length;
+                    for (int up = 0; up < 5; up++)
+                    {
+                        IUIAutomationElement parent = walker.GetParentElement(cur);
+                        if (parent == null) break;
+                        cur = parent;
+                        if (up >= 2)
+                        {
+                            IUIAutomationElementArray probeSub = SafeFindAllBuildCache(cur, _condHyperlink, _linkCacheReq);
+                            if (probeSub != null && probeSub.Length >= totalConvLinks && probeSub.Length <= rawTotal)
+                            {
+                                sidebarScope = cur;
+                                if (up >= 3) break;
+                            }
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            if (mainDoc == null)
+            {
+                string dummyUrl, dummyName;
+                TryFindMainDocument(root, null, out mainDoc, out dummyUrl, out dummyName);
+            }
+
+            var built = new HotSidebarIndex
+            {
+                Hwnd = hwnd,
+                Root = root,
+                SidebarScope = sidebarScope,
+                MainDoc = mainDoc,
+                Candidates = candidates,
+                IndexByConvId = byCid,
+                BreadcrumbProjId = breadcrumbProjId
+            };
+            Volatile.Write(ref _hotIndex, built);
+            return built;
+        }
+
+        private static IUIAutomationElement EnsureWebAccessibilityReady(IntPtr hwnd, int maxWaitMs)
         {
             if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd)) return null;
-            AutomationElement root = null;
-            try { root = AutomationElement.FromHandle(hwnd); }
+            IUIAutomation uia = EnsureUia();
+            if (uia == null) return null;
+
+            HotSidebarIndex hot = Volatile.Read(ref _hotIndex);
+            if (_lastWarmedHwnd == hwnd && hot != null && hot.Hwnd == hwnd && hot.Root != null)
+            {
+                try
+                {
+                    int unusedCt = hot.Root.CurrentControlType;
+                    return hot.Root;
+                }
+                catch { }
+            }
+
+            IUIAutomationElement root = null;
+            try { root = uia.ElementFromHandle(hwnd); }
             catch { return null; }
             if (root == null) return null;
 
-            if (_lastWarmedHwnd == hwnd && SafeFindFirst(root, CondWebDomProbe) != null)
+            if (_lastWarmedHwnd == hwnd && SafeFindFirst(root, _condWebDomProbe) != null)
                 return root;
 
-            PingRenderWidgetChildren(hwnd);
-            if (SafeFindFirst(root, CondWebDomProbe) != null)
+            PingRenderWidgetChildren(uia, hwnd);
+            if (SafeFindFirst(root, _condWebDomProbe) != null)
             {
                 _lastWarmedHwnd = hwnd;
                 return root;
@@ -3733,13 +5619,13 @@ namespace AntigravitySidebar
             bool repinged = false;
             while (sw.ElapsedMilliseconds < maxWaitMs)
             {
-                Thread.Sleep(12);
-                if (!repinged && sw.ElapsedMilliseconds >= 130)
+                Thread.Sleep(10);
+                if (!repinged && sw.ElapsedMilliseconds >= 120)
                 {
                     repinged = true;
-                    PingRenderWidgetChildren(hwnd);
+                    PingRenderWidgetChildren(uia, hwnd);
                 }
-                if (SafeFindFirst(root, CondWebDomProbe) != null)
+                if (SafeFindFirst(root, _condWebDomProbe) != null)
                 {
                     _lastWarmedHwnd = hwnd;
                     return root;
@@ -3748,7 +5634,7 @@ namespace AntigravitySidebar
             return root;
         }
 
-        private static void PingRenderWidgetChildren(IntPtr hwnd)
+        private static void PingRenderWidgetChildren(IUIAutomation uia, IntPtr hwnd)
         {
             try
             {
@@ -3766,10 +5652,10 @@ namespace AntigravitySidebar
                 {
                     try
                     {
-                        AutomationElement cel = AutomationElement.FromHandle(renderChildren[i]);
+                        IUIAutomationElement cel = uia.ElementFromHandle(renderChildren[i]);
                         if (cel != null)
                         {
-                            var unused = cel.Current.ControlType;
+                            int unused = cel.CurrentControlType;
                         }
                     }
                     catch { }
@@ -3782,18 +5668,21 @@ namespace AntigravitySidebar
         {
             if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd)) return null;
             string winTitle = Native.GetTitle(hwnd);
-            AutomationElement root = EnsureWebAccessibilityReady(hwnd, 90);
+            IUIAutomationElement root = EnsureWebAccessibilityReady(hwnd, 80);
             if (root == null)
-            {
                 return BuildFallbackRouteFromWindowTitle(hwnd, winTitle);
-            }
 
-            AutomationElement mainDoc;
+            HotSidebarIndex hot = Volatile.Read(ref _hotIndex);
+            IUIAutomationElement cachedDoc = (hot != null && hot.Hwnd == hwnd) ? hot.MainDoc : null;
+
+            IUIAutomationElement mainDoc;
             string docUrl;
             string docName;
-            if (TryFindMainDocument(root, out mainDoc, out docUrl, out docName))
+            if (TryFindMainDocument(root, cachedDoc, out mainDoc, out docUrl, out docName))
             {
-                // Guard against Chromium's ~30ms async UIA Document attribute lag right after an instant SPA route jump
+                if (hot != null && hot.Hwnd == hwnd && hot.MainDoc == null && mainDoc != null)
+                    hot.MainDoc = mainDoc;
+
                 if (!string.IsNullOrEmpty(winTitle) && !string.IsNullOrEmpty(docName))
                 {
                     string winConv, winProj;
@@ -3804,9 +5693,9 @@ namespace AntigravitySidebar
                     if (cleanWinConv.Length >= 2 && docConv.Length > 0 &&
                         !docConv.StartsWith(cleanWinConv, StringComparison.OrdinalIgnoreCase))
                     {
-                        Thread.Sleep(40);
+                        Thread.Sleep(24);
                         winTitle = Native.GetTitle(hwnd);
-                        TryFindMainDocument(root, out mainDoc, out docUrl, out docName);
+                        TryFindMainDocument(root, mainDoc, out mainDoc, out docUrl, out docName);
                     }
                 }
 
@@ -3859,7 +5748,6 @@ namespace AntigravitySidebar
             {
                 convTitle = t.Substring(0, sep).Trim();
                 string rhs = t.Substring(sep + 3).Trim();
-                // Guard against truncated Win32 title like "长标题 - Antigravity..." without dropping projects named "Antigravity..."
                 if (!rhs.Equals("Antigravity", StringComparison.OrdinalIgnoreCase) &&
                     !rhs.EndsWith("...", StringComparison.Ordinal) &&
                     !rhs.EndsWith("…", StringComparison.Ordinal))
@@ -3980,29 +5868,33 @@ namespace AntigravitySidebar
             string oldTitle,
             bool light,
             ManualResetEventSlim titleChangedSignal,
-            Action ensureCurtainFrozen)
+            Action ensureCurtainFrozen,
+            long clickStartTicks)
         {
             if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd) || entry == null)
                 return null;
             if (string.IsNullOrEmpty(entry.Query) && string.IsNullOrEmpty(entry.ConversationId) && string.IsNullOrEmpty(entry.ProjectId))
                 return null;
 
-            AutomationElement root = EnsureWebAccessibilityReady(hwnd, 320);
+            long tStart = (clickStartTicks > 0) ? clickStartTicks : Stopwatch.GetTimestamp();
+            IUIAutomationElement root = EnsureWebAccessibilityReady(hwnd, 260);
 
-            // TIER 1: Zero-Modal, Zero-Curtain, Zero-Keystroke Direct React-Router SPA Navigation (~30-45ms)!
-            // Works even when Antigravity is narrow and left sidebar is visually collapsed off-canvas!
+            // TIER 0 (~55us O(1) Pre-Indexed Direct COM Invoke!) & TIER 1 (~6.8ms Scoped FindAllBuildCache):
+            // Zero-Modal, Zero-Curtain, Zero-Keystroke Direct React-Router SPA Navigation!
             if (root != null)
             {
                 ActiveRouteInfo directRoute;
-                DirectSwitchResult directResult = TrySwitchDirectViaHyperlink(hwnd, root, entry, preferredConvId, oldTitle, titleChangedSignal, out directRoute);
+                DirectSwitchResult directResult = TrySwitchDirectViaHyperlink(hwnd, root, entry, preferredConvId, oldTitle, titleChangedSignal, tStart, out directRoute);
                 if (directResult == DirectSwitchResult.AlreadyActive || directResult == DirectSwitchResult.Switched)
                 {
+                    RefreshHotIndexAsync(hwnd);
                     return directRoute ?? QueryActiveRouteFromRoot(hwnd, root);
                 }
             }
 
             // TIER 2: Fallback for collapsed project groups or deep older conversations not mounted in sidebar links.
             // Raise hardware-synchronized ULW_OPAQUE curtain ONLY when we actually need to open the search modal!
+            Volatile.Write(ref Native.PerfTelemetry.LastSwitchTier, 2);
             if (ensureCurtainFrozen != null)
                 ensureCurtainFrozen();
 
@@ -4011,7 +5903,7 @@ namespace AntigravitySidebar
             {
                 try
                 {
-                    invoked = TrySwitchViaUiaModal(hwnd, root, entry);
+                    invoked = TrySwitchViaUiaModal(hwnd, root, entry, tStart);
                 }
                 catch
                 {
@@ -4023,13 +5915,14 @@ namespace AntigravitySidebar
             }
             else
             {
-                // Ultimate fallback if UIA root completely unavailable
                 if (Native.GetForegroundWindow() != hwnd)
                 {
                     Native.ForceFocus(hwnd);
                     Thread.Sleep(15);
                 }
                 Native.SwitchAntigravityTo(hwnd, entry);
+                Interlocked.Exchange(ref Native.PerfTelemetry.LastSwitchDispatchTicks, Stopwatch.GetTimestamp() - tStart);
+                Interlocked.Increment(ref Native.PerfTelemetry.SwitchCount);
                 bool sig = titleChangedSignal.Wait(360);
                 if (!sig && string.Equals(Native.GetTitle(hwnd), oldTitle, StringComparison.Ordinal))
                 {
@@ -4047,16 +5940,16 @@ namespace AntigravitySidebar
             if (invoked)
             {
                 if (string.Equals(Native.GetTitle(hwnd), oldTitle, StringComparison.Ordinal))
-                    titleChangedSignal.Wait(160);
+                    titleChangedSignal.Wait(140);
 
                 Native.DwmFlush();
 
                 var paintSw = Stopwatch.StartNew();
-                while (paintSw.ElapsedMilliseconds < 240)
+                while (paintSw.ElapsedMilliseconds < 220)
                 {
                     if (Native.ProbeCanvasHasContent(hwnd, light))
                         break;
-                    Thread.Sleep(12);
+                    Thread.Sleep(10);
                 }
                 Native.DwmFlush();
             }
@@ -4067,16 +5960,19 @@ namespace AntigravitySidebar
                 Native.DwmFlush();
             }
 
+            RefreshHotIndexAsync(hwnd);
             return (root != null) ? QueryActiveRouteFromRoot(hwnd, root) : BuildFallbackRouteFromWindowTitle(hwnd, Native.GetTitle(hwnd));
         }
 
-        private static ActiveRouteInfo QueryActiveRouteFromRoot(IntPtr hwnd, AutomationElement root)
+        private static ActiveRouteInfo QueryActiveRouteFromRoot(IntPtr hwnd, IUIAutomationElement root)
         {
             string winTitle = Native.GetTitle(hwnd);
-            AutomationElement doc;
+            HotSidebarIndex hot = Volatile.Read(ref _hotIndex);
+            IUIAutomationElement cachedDoc = (hot != null && hot.Hwnd == hwnd) ? hot.MainDoc : null;
+            IUIAutomationElement doc;
             string url;
             string docName;
-            if (root != null && TryFindMainDocument(root, out doc, out url, out docName))
+            if (root != null && TryFindMainDocument(root, cachedDoc, out doc, out url, out docName))
             {
                 string convTitle;
                 string projName;
@@ -4094,145 +5990,185 @@ namespace AntigravitySidebar
             return BuildFallbackRouteFromWindowTitle(hwnd, winTitle);
         }
 
+        private static bool ConfirmDirectRouteSwitched(
+            IntPtr hwnd,
+            IUIAutomationElement root,
+            IUIAutomationElement cachedDoc,
+            SidebarLinkCandidate chosen,
+            ProjectEntry entry,
+            string resolvedProjId,
+            string resolvedConvTitle,
+            string oldTitle,
+            ManualResetEventSlim titleChangedSignal,
+            int waitBudgetMs,
+            out ActiveRouteInfo resolvedRoute)
+        {
+            resolvedRoute = null;
+            var sw = Stopwatch.StartNew();
+            int nextDocCheckMs = 2;
+            while (sw.ElapsedMilliseconds < waitBudgetMs)
+            {
+                string curWinTitle = Native.GetTitle(hwnd);
+                if ((titleChangedSignal != null && titleChangedSignal.IsSet) ||
+                    !string.Equals(curWinTitle, oldTitle, StringComparison.Ordinal))
+                {
+                    resolvedRoute = new ActiveRouteInfo
+                    {
+                        Hwnd = hwnd,
+                        ConversationId = chosen.ConvId ?? string.Empty,
+                        ProjectId = resolvedProjId ?? string.Empty,
+                        ConversationTitle = resolvedConvTitle,
+                        ProjectName = entry.ProjectName ?? string.Empty,
+                        WindowTitle = curWinTitle
+                    };
+                    return true;
+                }
+
+                // React Router history.pushState updates MainDoc URL in ~1-4ms (10x earlier than Electron's async Win32 SetWindowText!)
+                if (!string.IsNullOrEmpty(chosen.ConvId) && sw.ElapsedMilliseconds >= nextDocCheckMs)
+                {
+                    nextDocCheckMs += 10;
+                    IUIAutomationElement docEl;
+                    string nowUrl;
+                    string nowDocName;
+                    if (TryFindMainDocument(root, cachedDoc, out docEl, out nowUrl, out nowDocName))
+                    {
+                        string nowCid = ExtractConversationIdFromUrl(nowUrl);
+                        if (string.Equals(nowCid, chosen.ConvId, StringComparison.OrdinalIgnoreCase))
+                        {
+                            resolvedRoute = new ActiveRouteInfo
+                            {
+                                Hwnd = hwnd,
+                                ConversationId = nowCid,
+                                ProjectId = !string.IsNullOrEmpty(resolvedProjId) ? resolvedProjId : ExtractProjectIdFromUrl(nowUrl),
+                                ConversationTitle = resolvedConvTitle,
+                                ProjectName = entry.ProjectName ?? string.Empty,
+                                WindowTitle = Native.GetTitle(hwnd)
+                            };
+                            return true;
+                        }
+                    }
+                }
+
+                if (titleChangedSignal != null)
+                    titleChangedSignal.Wait(2);
+                else
+                    Thread.Sleep(2);
+            }
+            return false;
+        }
+
         private static DirectSwitchResult TrySwitchDirectViaHyperlink(
             IntPtr hwnd,
-            AutomationElement root,
+            IUIAutomationElement root,
             ProjectEntry entry,
             string preferredConvId,
             string oldTitle,
             ManualResetEventSlim titleChangedSignal,
+            long tStart,
             out ActiveRouteInfo resolvedRoute)
         {
             resolvedRoute = null;
             try
             {
-                // When a modal dialog is open, Radix/Base-UI marks the underlying app aria-hidden; let Tier-2 handle modal state cleanly.
-                if (SafeFindFirst(root, CondWindow) != null)
-                    return DirectSwitchResult.NeedModalFallback;
-
-                // Single UIA query (~25ms) fetches BOTH the active breadcrumb project AND all sidebar conversation links!
-                AutomationElementCollection rawLinks = SafeFindAll(root, CondHyperlink);
-                if (rawLinks == null || rawLinks.Count == 0)
-                    return DirectSwitchResult.NeedModalFallback;
-
-                var candidates = new List<SidebarLinkCandidate>(rawLinks.Count);
-                string runningOwnerProjId = string.Empty;
-                string breadcrumbProjId = string.Empty;
-                for (int i = 0; i < rawLinks.Count; i++)
+                // --- TIER 0: ~55us Hot Pre-Indexed O(1) Direct COM Invoke (ZERO DOM tree walk!) ---
+                HotSidebarIndex hot = Volatile.Read(ref _hotIndex);
+                if (hot != null && hot.Hwnd == hwnd && hot.Candidates != null && hot.Candidates.Count > 0)
                 {
-                    AutomationElement link = rawLinks[i];
-                    if (link == null) continue;
-                    string url = GetElementValue(link);
-                    if (string.IsNullOrEmpty(url)) continue;
-
-                    string nm = string.Empty;
-                    try { nm = (link.Current.Name ?? string.Empty).Trim(); } catch { }
-
-                    // Extract active project UUID straight from top breadcrumb ("项目：xxx" / "Project: xxx") with 0 extra UIA queries!
-                    if (nm.StartsWith("项目：", StringComparison.OrdinalIgnoreCase) ||
-                        nm.StartsWith("Project:", StringComparison.OrdinalIgnoreCase))
+                    if (entry.IsProjectGroup && !string.IsNullOrEmpty(entry.ProjectId) &&
+                        !string.IsNullOrEmpty(hot.BreadcrumbProjId) &&
+                        string.Equals(entry.ProjectId, hot.BreadcrumbProjId, StringComparison.OrdinalIgnoreCase))
                     {
-                        breadcrumbProjId = ExtractProjectIdFromUrl(url);
-                        continue;
-                    }
-
-                    string cid = ExtractConversationIdFromUrl(url);
-                    string newChatPid = string.IsNullOrEmpty(cid) ? ExtractProjectIdFromUrl(url) : string.Empty;
-                    if (!string.IsNullOrEmpty(newChatPid))
-                        runningOwnerProjId = newChatPid;
-
-                    candidates.Add(new SidebarLinkCandidate
-                    {
-                        Element = link,
-                        Name = nm,
-                        Url = url,
-                        ConvId = cid,
-                        NewChatProjectId = newChatPid,
-                        OwnerProjectId = !string.IsNullOrEmpty(cid) ? runningOwnerProjId : string.Empty
-                    });
-                }
-
-                if (entry.IsProjectGroup && !string.IsNullOrEmpty(entry.ProjectId) &&
-                    !string.IsNullOrEmpty(breadcrumbProjId) &&
-                    string.Equals(entry.ProjectId, breadcrumbProjId, StringComparison.OrdinalIgnoreCase))
-                {
-                    resolvedRoute = new ActiveRouteInfo
-                    {
-                        Hwnd = hwnd,
-                        ConversationId = !string.IsNullOrEmpty(preferredConvId) ? preferredConvId : (entry.ConversationId ?? string.Empty),
-                        ProjectId = entry.ProjectId,
-                        ConversationTitle = entry.ActiveConvTitle ?? string.Empty,
-                        ProjectName = entry.ProjectName ?? entry.Label ?? string.Empty,
-                        WindowTitle = oldTitle
-                    };
-                    return DirectSwitchResult.AlreadyActive;
-                }
-
-                if (candidates.Count == 0)
-                    return DirectSwitchResult.NeedModalFallback;
-
-                int pickIdx = ChooseBestSidebarLink(candidates, entry, preferredConvId);
-                if (pickIdx < 0)
-                    return DirectSwitchResult.NeedModalFallback;
-
-                SidebarLinkCandidate chosen = candidates[pickIdx];
-                if (!TryInvokeElement(chosen.Element))
-                    return DirectSwitchResult.NeedModalFallback;
-
-                string resolvedProjId = !string.IsNullOrEmpty(entry.ProjectId)
-                    ? entry.ProjectId
-                    : (!string.IsNullOrEmpty(chosen.OwnerProjectId) ? chosen.OwnerProjectId : chosen.NewChatProjectId);
-                string resolvedConvTitle = !string.IsNullOrEmpty(chosen.Name)
-                    ? chosen.Name
-                    : (entry.ActiveConvTitle ?? entry.Query ?? string.Empty);
-
-                // Confirm SPA route transition (~10-25ms typical via zero-cost Win32 GetTitle!)
-                var sw = Stopwatch.StartNew();
-                bool checkedDocFallback = false;
-                while (sw.ElapsedMilliseconds < 185)
-                {
-                    string curWinTitle = Native.GetTitle(hwnd);
-                    if ((titleChangedSignal != null && titleChangedSignal.IsSet) ||
-                        !string.Equals(curWinTitle, oldTitle, StringComparison.Ordinal))
-                    {
+                        Interlocked.Exchange(ref Native.PerfTelemetry.LastSwitchDispatchTicks, Stopwatch.GetTimestamp() - tStart);
+                        Volatile.Write(ref Native.PerfTelemetry.LastSwitchTier, 0);
+                        Interlocked.Increment(ref Native.PerfTelemetry.SwitchCount);
                         resolvedRoute = new ActiveRouteInfo
                         {
                             Hwnd = hwnd,
-                            ConversationId = chosen.ConvId ?? string.Empty,
-                            ProjectId = resolvedProjId ?? string.Empty,
-                            ConversationTitle = resolvedConvTitle,
-                            ProjectName = entry.ProjectName ?? string.Empty,
-                            WindowTitle = curWinTitle
+                            ConversationId = !string.IsNullOrEmpty(preferredConvId) ? preferredConvId : (entry.ConversationId ?? string.Empty),
+                            ProjectId = entry.ProjectId,
+                            ConversationTitle = entry.ActiveConvTitle ?? string.Empty,
+                            ProjectName = entry.ProjectName ?? entry.Label ?? string.Empty,
+                            WindowTitle = oldTitle
                         };
-                        return DirectSwitchResult.Switched;
+                        return DirectSwitchResult.AlreadyActive;
                     }
 
-                    // Only query Document URL if two distinct projects happen to share an identical conversation title!
-                    if (!checkedDocFallback && sw.ElapsedMilliseconds >= 55 && !string.IsNullOrEmpty(chosen.ConvId))
+                    int hotPick = ChooseBestSidebarLink(hot.Candidates, hot.IndexByConvId, entry, preferredConvId);
+                    if (hotPick >= 0)
                     {
-                        checkedDocFallback = true;
-                        AutomationElement docEl;
-                        string nowUrl;
-                        string nowDocName;
-                        if (TryFindMainDocument(root, out docEl, out nowUrl, out nowDocName))
+                        SidebarLinkCandidate hotChosen = hot.Candidates[hotPick];
+                        if (TryInvokeCandidate(hotChosen))
                         {
-                            string nowCid = ExtractConversationIdFromUrl(nowUrl);
-                            if (string.Equals(nowCid, chosen.ConvId, StringComparison.OrdinalIgnoreCase))
-                            {
-                                resolvedRoute = new ActiveRouteInfo
-                                {
-                                    Hwnd = hwnd,
-                                    ConversationId = nowCid,
-                                    ProjectId = ExtractProjectIdFromUrl(nowUrl),
-                                    ConversationTitle = resolvedConvTitle,
-                                    ProjectName = entry.ProjectName ?? string.Empty,
-                                    WindowTitle = Native.GetTitle(hwnd)
-                                };
+                            Interlocked.Exchange(ref Native.PerfTelemetry.LastSwitchDispatchTicks, Stopwatch.GetTimestamp() - tStart);
+                            Volatile.Write(ref Native.PerfTelemetry.LastSwitchTier, 0);
+                            Interlocked.Increment(ref Native.PerfTelemetry.SwitchCount);
+
+                            string hotProjId = !string.IsNullOrEmpty(entry.ProjectId)
+                                ? entry.ProjectId
+                                : (!string.IsNullOrEmpty(hotChosen.OwnerProjectId) ? hotChosen.OwnerProjectId : hotChosen.NewChatProjectId);
+                            string hotConvTitle = !string.IsNullOrEmpty(hotChosen.Name)
+                                ? hotChosen.Name
+                                : (entry.ActiveConvTitle ?? entry.Query ?? string.Empty);
+
+                            if (ConfirmDirectRouteSwitched(hwnd, root, hot.MainDoc, hotChosen, entry, hotProjId, hotConvTitle, oldTitle, titleChangedSignal, 36, out resolvedRoute))
                                 return DirectSwitchResult.Switched;
-                            }
                         }
                     }
-                    Thread.Sleep(4);
+                }
+
+                // --- TIER 1: Scoped Bulk FindAllBuildCache (~6.8ms vs 80ms Managed UIA!) ---
+                // Check for open modal dialog only if Tier-0 missed!
+                if (HasOpenModalDialog(root, hot != null && hot.Hwnd == hwnd ? hot.MainDoc : null))
+                    return DirectSwitchResult.NeedModalFallback;
+
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    HotSidebarIndex refreshed = RebuildHotSidebarIndex(hwnd, root, forceFullRootDiscovery: attempt > 0);
+                    if (refreshed == null || refreshed.Candidates == null || refreshed.Candidates.Count == 0)
+                        break;
+
+                    if (entry.IsProjectGroup && !string.IsNullOrEmpty(entry.ProjectId) &&
+                        !string.IsNullOrEmpty(refreshed.BreadcrumbProjId) &&
+                        string.Equals(entry.ProjectId, refreshed.BreadcrumbProjId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Interlocked.Exchange(ref Native.PerfTelemetry.LastSwitchDispatchTicks, Stopwatch.GetTimestamp() - tStart);
+                        Volatile.Write(ref Native.PerfTelemetry.LastSwitchTier, 1);
+                        Interlocked.Increment(ref Native.PerfTelemetry.SwitchCount);
+                        resolvedRoute = new ActiveRouteInfo
+                        {
+                            Hwnd = hwnd,
+                            ConversationId = !string.IsNullOrEmpty(preferredConvId) ? preferredConvId : (entry.ConversationId ?? string.Empty),
+                            ProjectId = entry.ProjectId,
+                            ConversationTitle = entry.ActiveConvTitle ?? string.Empty,
+                            ProjectName = entry.ProjectName ?? entry.Label ?? string.Empty,
+                            WindowTitle = oldTitle
+                        };
+                        return DirectSwitchResult.AlreadyActive;
+                    }
+
+                    int pickIdx = ChooseBestSidebarLink(refreshed.Candidates, refreshed.IndexByConvId, entry, preferredConvId);
+                    if (pickIdx < 0)
+                        break;
+
+                    SidebarLinkCandidate chosen = refreshed.Candidates[pickIdx];
+                    if (!TryInvokeCandidate(chosen))
+                        continue;
+
+                    Interlocked.Exchange(ref Native.PerfTelemetry.LastSwitchDispatchTicks, Stopwatch.GetTimestamp() - tStart);
+                    Volatile.Write(ref Native.PerfTelemetry.LastSwitchTier, 1);
+                    Interlocked.Increment(ref Native.PerfTelemetry.SwitchCount);
+
+                    string resolvedProjId = !string.IsNullOrEmpty(entry.ProjectId)
+                        ? entry.ProjectId
+                        : (!string.IsNullOrEmpty(chosen.OwnerProjectId) ? chosen.OwnerProjectId : chosen.NewChatProjectId);
+                    string resolvedConvTitle = !string.IsNullOrEmpty(chosen.Name)
+                        ? chosen.Name
+                        : (entry.ActiveConvTitle ?? entry.Query ?? string.Empty);
+
+                    int waitBudgetMs = (attempt == 0) ? 75 : 120;
+                    if (ConfirmDirectRouteSwitched(hwnd, root, refreshed.MainDoc, chosen, entry, resolvedProjId, resolvedConvTitle, oldTitle, titleChangedSignal, waitBudgetMs, out resolvedRoute))
+                        return DirectSwitchResult.Switched;
                 }
 
                 return DirectSwitchResult.NeedModalFallback;
@@ -4243,11 +6179,114 @@ namespace AntigravitySidebar
             }
         }
 
-        private static int ChooseBestSidebarLink(List<SidebarLinkCandidate> list, ProjectEntry entry, string preferredConvId)
+        private static bool HasOpenModalDialog(IUIAutomationElement root, IUIAutomationElement cachedDoc)
         {
-            // Priority 1: Runtime last-visited conversation ID in this project
+            if (cachedDoc != null)
+            {
+                try
+                {
+                    if (cachedDoc.FindFirst(TreeScope_Children, _condWindow) != null)
+                        return true;
+                }
+                catch { }
+            }
+            return SafeFindFirst(root, _condWindow) != null;
+        }
+
+        private static List<SidebarLinkCandidate> BuildSidebarCandidatesCached(
+            IUIAutomationElementArray rawLinks,
+            out string breadcrumbProjId,
+            out IUIAutomationElement firstConvLinkEl,
+            out int totalConvLinks,
+            out Dictionary<string, int> indexByConvId)
+        {
+            breadcrumbProjId = string.Empty;
+            firstConvLinkEl = null;
+            totalConvLinks = 0;
+            int rawCount = 0;
+            try { if (rawLinks != null) rawCount = rawLinks.Length; } catch { rawCount = 0; }
+            var candidates = new List<SidebarLinkCandidate>(rawCount);
+            indexByConvId = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            if (rawCount <= 0) return candidates;
+
+            string runningOwnerProjId = string.Empty;
+            for (int i = 0; i < rawCount; i++)
+            {
+                IUIAutomationElement link = null;
+                try { link = rawLinks.GetElement(i); } catch { }
+                if (link == null) continue;
+
+                string url = GetCachedOrCurrentStringProp(link, UIA_ValueValuePropertyId);
+                if (string.IsNullOrEmpty(url)) continue;
+
+                string nm = (GetCachedOrCurrentStringProp(link, UIA_NamePropertyId) ?? string.Empty).Trim();
+                if (nm.StartsWith("项目：", StringComparison.OrdinalIgnoreCase) ||
+                    nm.StartsWith("Project:", StringComparison.OrdinalIgnoreCase))
+                {
+                    breadcrumbProjId = ExtractProjectIdFromUrl(url);
+                    continue;
+                }
+
+                string cid = ExtractConversationIdFromUrl(url);
+                string newChatPid = string.IsNullOrEmpty(cid) ? ExtractProjectIdFromUrl(url) : string.Empty;
+                if (!string.IsNullOrEmpty(newChatPid))
+                    runningOwnerProjId = newChatPid;
+
+                IUIAutomationInvokePattern invPat = null;
+                try { invPat = link.GetCachedPattern(UIA_InvokePatternId) as IUIAutomationInvokePattern; } catch { }
+
+                if (!string.IsNullOrEmpty(cid))
+                {
+                    totalConvLinks++;
+                    if (firstConvLinkEl == null)
+                        firstConvLinkEl = link;
+                }
+
+                int idx = candidates.Count;
+                candidates.Add(new SidebarLinkCandidate
+                {
+                    Element = link,
+                    InvokePat = invPat,
+                    Name = nm,
+                    Url = url,
+                    ConvId = cid,
+                    NewChatProjectId = newChatPid,
+                    OwnerProjectId = !string.IsNullOrEmpty(cid) ? runningOwnerProjId : string.Empty
+                });
+
+                if (!string.IsNullOrEmpty(cid) && !indexByConvId.ContainsKey(cid))
+                    indexByConvId[cid] = idx;
+            }
+            return candidates;
+        }
+
+        private static string GetCachedOrCurrentStringProp(IUIAutomationElement el, int propId)
+        {
+            if (el == null) return string.Empty;
+            try
+            {
+                object v = el.GetCachedPropertyValue(propId);
+                string s = v as string;
+                if (s != null) return s;
+            }
+            catch { }
+            try
+            {
+                object v = el.GetCurrentPropertyValue(propId);
+                return (v as string) ?? string.Empty;
+            }
+            catch { }
+            return string.Empty;
+        }
+
+        private static int ChooseBestSidebarLink(List<SidebarLinkCandidate> list, Dictionary<string, int> byCid, ProjectEntry entry, string preferredConvId)
+        {
+            int hitIdx;
+            // Priority 1: O(1) dictionary lookup for runtime last-visited conversation ID in this project
             if (!string.IsNullOrEmpty(preferredConvId))
             {
+                if (byCid != null && byCid.TryGetValue(preferredConvId, out hitIdx))
+                    return hitIdx;
                 for (int i = 0; i < list.Count; i++)
                 {
                     if (!string.IsNullOrEmpty(list[i].ConvId) &&
@@ -4256,9 +6295,11 @@ namespace AntigravitySidebar
                 }
             }
 
-            // Priority 2: Summary-bound ConversationId UUID
+            // Priority 2: O(1) dictionary lookup for summary-bound ConversationId UUID
             if (!string.IsNullOrEmpty(entry.ConversationId))
             {
+                if (byCid != null && byCid.TryGetValue(entry.ConversationId, out hitIdx))
+                    return hitIdx;
                 for (int i = 0; i < list.Count; i++)
                 {
                     if (!string.IsNullOrEmpty(list[i].ConvId) &&
@@ -4277,7 +6318,7 @@ namespace AntigravitySidebar
                     {
                         if (i + 1 < list.Count && !string.IsNullOrEmpty(list[i + 1].ConvId))
                             return i + 1;
-                        return i; // Empty brand-new project with 0 conversations -> open project landing page
+                        return i;
                     }
                 }
             }
@@ -4315,29 +6356,56 @@ namespace AntigravitySidebar
             return -1;
         }
 
-        private static bool TryFindMainDocument(AutomationElement root, out AutomationElement bestDoc, out string bestUrl, out string bestName)
+        private static bool IsValidMainDocUrl(string val)
+        {
+            return !string.IsNullOrEmpty(val) &&
+                   (val.StartsWith("http://127.0.0.1:", StringComparison.OrdinalIgnoreCase) ||
+                    val.StartsWith("http://localhost:", StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static bool TryFindMainDocument(
+            IUIAutomationElement root,
+            IUIAutomationElement cachedDoc,
+            out IUIAutomationElement bestDoc,
+            out string bestUrl,
+            out string bestName)
         {
             bestDoc = null;
             bestUrl = string.Empty;
             bestName = string.Empty;
-            if (root == null) return false;
 
-            AutomationElementCollection docs = SafeFindAll(root, CondDocument);
-            if (docs == null || docs.Count == 0) return false;
-
-            for (int i = 0; i < docs.Count; i++)
+            // Fast O(1) direct read on cached MainDoc (~120us vs 25ms full-DOM walk!)
+            if (cachedDoc != null)
             {
-                AutomationElement d = docs[i];
+                try
+                {
+                    string cUrl = (cachedDoc.GetCurrentPropertyValue(UIA_ValueValuePropertyId) as string) ?? string.Empty;
+                    if (IsValidMainDocUrl(cUrl))
+                    {
+                        bestDoc = cachedDoc;
+                        bestUrl = cUrl;
+                        bestName = cachedDoc.CurrentName ?? string.Empty;
+                        return true;
+                    }
+                }
+                catch { }
+            }
+
+            if (root == null) return false;
+            IUIAutomationElementArray docs = SafeFindAllBuildCache(root, _condDocument, _docCacheReq);
+            int docCount = 0;
+            try { if (docs != null) docCount = docs.Length; } catch { docCount = 0; }
+            if (docCount <= 0) return false;
+
+            for (int i = 0; i < docCount; i++)
+            {
+                IUIAutomationElement d = null;
+                try { d = docs.GetElement(i); } catch { }
                 if (d == null) continue;
-                string val = GetElementValue(d);
-                if (string.IsNullOrEmpty(val)) continue;
-                if (!val.StartsWith("http://127.0.0.1:", StringComparison.OrdinalIgnoreCase) &&
-                    !val.StartsWith("http://localhost:", StringComparison.OrdinalIgnoreCase))
-                    continue;
+                string val = GetCachedOrCurrentStringProp(d, UIA_ValueValuePropertyId);
+                if (!IsValidMainDocUrl(val)) continue;
 
-                string nm = string.Empty;
-                try { nm = d.Current.Name ?? string.Empty; } catch { }
-
+                string nm = GetCachedOrCurrentStringProp(d, UIA_NamePropertyId);
                 if (nm.EndsWith(" - Antigravity", StringComparison.OrdinalIgnoreCase) ||
                     nm.Equals("Antigravity", StringComparison.OrdinalIgnoreCase))
                 {
@@ -4359,22 +6427,9 @@ namespace AntigravitySidebar
             return bestDoc != null;
         }
 
-        private static string GetElementValue(AutomationElement el)
+        private static bool TrySwitchViaUiaModal(IntPtr hwnd, IUIAutomationElement root, ProjectEntry entry, long tStart)
         {
-            if (el == null) return string.Empty;
-            try
-            {
-                object vpObj;
-                if (el.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj))
-                    return ((ValuePattern)vpObj).Current.Value ?? string.Empty;
-            }
-            catch { }
-            return string.Empty;
-        }
-
-        private static bool TrySwitchViaUiaModal(IntPtr hwnd, AutomationElement root, ProjectEntry entry)
-        {
-            AutomationElement modal = SafeFindFirst(root, CondWindow);
+            IUIAutomationElement modal = SafeFindFirst(root, _condWindow);
             bool useUnifiedConvSearch = !entry.IsProjectSearch || !string.IsNullOrEmpty(entry.ActiveConvTitle) || !string.IsNullOrEmpty(entry.ProjectName);
 
             if (useUnifiedConvSearch)
@@ -4407,25 +6462,30 @@ namespace AntigravitySidebar
 
             if (modal == null)
             {
-                // Safety net: if a chord was sent while UIA lagged, ensure no stray modal remains open
                 if (Native.GetForegroundWindow() == hwnd)
                     Native.SendEscKey();
                 return false;
             }
 
-            // FAST PATH (0 characters typed!): check if target item is ALREADY in the pre-populated list!
+            // FAST PATH (0 characters typed!): bulk-fetch pre-populated modal items via FindAllBuildCache!
             var listSw = Stopwatch.StartNew();
-            AutomationElementCollection initialItems = null;
+            IUIAutomationElementArray initialItems = null;
             while (listSw.ElapsedMilliseconds < 65)
             {
-                initialItems = SafeFindAll(modal, CondListItem);
-                if (initialItems != null && initialItems.Count > 0) break;
+                initialItems = SafeFindAllBuildCache(modal, _condListItem, _listItemCacheReq);
+                int cnt = 0;
+                try { if (initialItems != null) cnt = initialItems.Length; } catch { }
+                if (cnt > 0) break;
                 Thread.Sleep(4);
             }
 
-            AutomationElement matched = FindBestMatchingModalItem(initialItems, entry);
+            IUIAutomationElement matched = FindBestMatchingModalItem(initialItems, entry, allowBroadProjectMatch: string.IsNullOrEmpty(entry.ActiveConvTitle));
             if (matched != null && TryInvokeElement(matched))
+            {
+                Interlocked.Exchange(ref Native.PerfTelemetry.LastSwitchDispatchTicks, Stopwatch.GetTimestamp() - tStart);
+                Interlocked.Increment(ref Native.PerfTelemetry.SwitchCount);
                 return true;
+            }
 
             // FILTER PATH: apply best filter keyword directly via UIA ValuePattern on the real search input!
             string filterQuery = ChooseModalFilterQuery(entry);
@@ -4438,19 +6498,22 @@ namespace AntigravitySidebar
                     Native.SendUnicodeText(filterQuery);
                 }
 
-                Thread.Sleep(24);
+                Thread.Sleep(20);
                 var filterSw = Stopwatch.StartNew();
                 while (filterSw.ElapsedMilliseconds < 220)
                 {
-                    var filteredItems = SafeFindAll(modal, CondListItem);
-                    matched = FindBestMatchingModalItem(filteredItems, entry);
+                    IUIAutomationElementArray filteredItems = SafeFindAllBuildCache(modal, _condListItem, _listItemCacheReq);
+                    matched = FindBestMatchingModalItem(filteredItems, entry, allowBroadProjectMatch: true);
                     if (matched != null && TryInvokeElement(matched))
+                    {
+                        Interlocked.Exchange(ref Native.PerfTelemetry.LastSwitchDispatchTicks, Stopwatch.GetTimestamp() - tStart);
+                        Interlocked.Increment(ref Native.PerfTelemetry.SwitchCount);
                         return true;
-                    Thread.Sleep(6);
+                    }
+                    Thread.Sleep(5);
                 }
             }
 
-            // 0 matches -> dismiss modal cleanly before returning!
             DismissModalCleanly(hwnd, root);
             return false;
         }
@@ -4463,31 +6526,31 @@ namespace AntigravitySidebar
             return entry.Label ?? string.Empty;
         }
 
-        private static bool TryInvokeSearchButton(AutomationElement root)
+        private static bool TryInvokeSearchButton(IUIAutomationElement root)
         {
-            AutomationElement btn = SafeFindFirst(root, CondSearchBtn);
+            IUIAutomationElement btn = SafeFindFirst(root, _condSearchBtn);
             return (btn != null && TryInvokeElement(btn));
         }
 
-        private static AutomationElement WaitForModal(AutomationElement root, int timeoutMs)
+        private static IUIAutomationElement WaitForModal(IUIAutomationElement root, int timeoutMs)
         {
             var sw = Stopwatch.StartNew();
             while (sw.ElapsedMilliseconds < timeoutMs)
             {
-                AutomationElement m = SafeFindFirst(root, CondWindow);
+                IUIAutomationElement m = SafeFindFirst(root, _condWindow);
                 if (m != null) return m;
                 Thread.Sleep(4);
             }
             return null;
         }
 
-        private static void WaitUntilModalCompletelyGone(IntPtr hwnd, AutomationElement root)
+        private static void WaitUntilModalCompletelyGone(IntPtr hwnd, IUIAutomationElement root)
         {
             var sw = Stopwatch.StartNew();
             bool sentEscFallback = false;
             while (sw.ElapsedMilliseconds < 750)
             {
-                if (SafeFindFirst(root, CondWindow) == null)
+                if (SafeFindFirst(root, _condWindow) == null)
                     return;
 
                 if (!sentEscFallback && sw.ElapsedMilliseconds >= 320)
@@ -4500,9 +6563,9 @@ namespace AntigravitySidebar
             }
         }
 
-        private static void DismissModalCleanly(IntPtr hwnd, AutomationElement root)
+        private static void DismissModalCleanly(IntPtr hwnd, IUIAutomationElement root)
         {
-            if (SafeFindFirst(root, CondWindow) == null) return;
+            if (SafeFindFirst(root, _condWindow) == null) return;
             if (Native.GetForegroundWindow() != hwnd)
             {
                 Native.ForceFocus(hwnd);
@@ -4512,103 +6575,116 @@ namespace AntigravitySidebar
             WaitUntilModalCompletelyGone(hwnd, root);
         }
 
-        private static bool TrySetSearchFilterValue(AutomationElement modal, string query)
+        private static bool TrySetSearchFilterValue(IUIAutomationElement modal, string query)
         {
             try
             {
-                AutomationElement namedMatch = null;
-                AutomationElement textCapableMatch = null;
-                AutomationElement fallbackMatch = null;
+                IUIAutomationValuePattern namedVp = null;
+                IUIAutomationValuePattern textCapableVp = null;
+                IUIAutomationValuePattern fallbackVp = null;
 
-                AutomationElementCollection combos = SafeFindAll(modal, CondComboBox);
-                if (combos != null)
+                IUIAutomationElementArray combos = SafeFindAllBuildCache(modal, _condComboBox, _comboCacheReq);
+                int cnt = 0;
+                try { if (combos != null) cnt = combos.Length; } catch { }
+                for (int i = 0; i < cnt; i++)
                 {
-                    for (int i = 0; i < combos.Count; i++)
+                    IUIAutomationElement c = null;
+                    try { c = combos.GetElement(i); } catch { }
+                    if (c == null) continue;
+
+                    IUIAutomationValuePattern vp = null;
+                    try { vp = (c.GetCachedPattern(UIA_ValuePatternId) ?? c.GetCurrentPattern(UIA_ValuePatternId)) as IUIAutomationValuePattern; } catch { }
+                    if (vp == null) continue;
+
+                    string nm = GetCachedOrCurrentStringProp(c, UIA_NamePropertyId);
+                    if (nm.IndexOf("搜索", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        nm.IndexOf("Search", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
-                        AutomationElement c = combos[i];
-                        if (c == null) continue;
-                        object patObj;
-                        if (!c.TryGetCurrentPattern(ValuePattern.Pattern, out patObj))
-                            continue;
+                        namedVp = vp;
+                        break;
+                    }
 
-                        string nm = string.Empty;
-                        try { nm = c.Current.Name ?? string.Empty; } catch { }
-                        if (nm.IndexOf("搜索", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            nm.IndexOf("Search", StringComparison.OrdinalIgnoreCase) >= 0)
-                        {
-                            namedMatch = c;
-                            break;
-                        }
-
-                        object txtPat;
-                        if (textCapableMatch == null && c.TryGetCurrentPattern(TextPattern.Pattern, out txtPat))
-                            textCapableMatch = c;
-                        else if (fallbackMatch == null)
-                            fallbackMatch = c;
+                    if (textCapableVp == null)
+                    {
+                        object txtPat = null;
+                        try { txtPat = c.GetCachedPattern(UIA_TextPatternId) ?? c.GetCurrentPattern(UIA_TextPatternId); } catch { }
+                        if (txtPat != null) textCapableVp = vp;
+                        else if (fallbackVp == null) fallbackVp = vp;
                     }
                 }
 
-                AutomationElement targetInput = namedMatch ?? textCapableMatch;
-                if (targetInput == null)
+                IUIAutomationValuePattern targetVp = namedVp ?? textCapableVp;
+                if (targetVp == null)
                 {
-                    AutomationElement ed = SafeFindFirst(modal, CondEdit);
-                    if (ed != null) targetInput = ed;
-                }
-                if (targetInput == null)
-                    targetInput = fallbackMatch;
-
-                if (targetInput != null)
-                {
-                    object vpObj;
-                    if (targetInput.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj))
+                    IUIAutomationElement ed = SafeFindFirst(modal, _condEdit);
+                    if (ed != null)
                     {
-                        ((ValuePattern)vpObj).SetValue(query);
-                        return true;
+                        try { targetVp = ed.GetCurrentPattern(UIA_ValuePatternId) as IUIAutomationValuePattern; } catch { }
                     }
+                }
+                if (targetVp == null)
+                    targetVp = fallbackVp;
+
+                if (targetVp != null)
+                {
+                    targetVp.SetValue(query);
+                    return true;
                 }
             }
             catch { }
             return false;
         }
 
-        private static AutomationElement FindBestMatchingModalItem(AutomationElementCollection items, ProjectEntry entry)
+        private static IUIAutomationElement FindBestMatchingModalItem(IUIAutomationElementArray items, ProjectEntry entry, bool allowBroadProjectMatch)
         {
-            if (items == null || items.Count == 0 || entry == null) return null;
+            int cnt = 0;
+            try { if (items != null) cnt = items.Length; } catch { }
+            if (cnt <= 0 || entry == null) return null;
 
             if (!string.IsNullOrEmpty(entry.ActiveConvTitle))
             {
-                AutomationElement hit = FindBestMatchingItemByKeyword(items, entry.ActiveConvTitle);
+                IUIAutomationElement hit = FindBestMatchingItemByKeyword(items, cnt, entry.ActiveConvTitle);
                 if (hit != null) return hit;
             }
-            if (!string.IsNullOrEmpty(entry.Query) && !string.Equals(entry.Query, entry.ActiveConvTitle, StringComparison.OrdinalIgnoreCase))
+            if (!entry.IsProjectGroup && !string.IsNullOrEmpty(entry.Query) &&
+                !string.Equals(entry.Query, entry.ActiveConvTitle, StringComparison.OrdinalIgnoreCase))
             {
-                AutomationElement hit = FindBestMatchingItemByKeyword(items, entry.Query);
+                IUIAutomationElement hit = FindBestMatchingItemByKeyword(items, cnt, entry.Query);
                 if (hit != null) return hit;
             }
-            if (!string.IsNullOrEmpty(entry.ProjectName))
+            if (allowBroadProjectMatch)
             {
-                AutomationElement hit = FindBestMatchingItemByKeyword(items, entry.ProjectName);
-                if (hit != null) return hit;
-            }
-            if (!string.IsNullOrEmpty(entry.Label) && entry.Label.Length >= 2)
-            {
-                AutomationElement hit = FindBestMatchingItemByKeyword(items, entry.Label);
-                if (hit != null) return hit;
+                if (!string.IsNullOrEmpty(entry.ProjectName))
+                {
+                    IUIAutomationElement hit = FindBestMatchingItemByKeyword(items, cnt, entry.ProjectName);
+                    if (hit != null) return hit;
+                }
+                if (!string.IsNullOrEmpty(entry.Query))
+                {
+                    IUIAutomationElement hit = FindBestMatchingItemByKeyword(items, cnt, entry.Query);
+                    if (hit != null) return hit;
+                }
+                if (!string.IsNullOrEmpty(entry.Label) && entry.Label.Length >= 2)
+                {
+                    IUIAutomationElement hit = FindBestMatchingItemByKeyword(items, cnt, entry.Label);
+                    if (hit != null) return hit;
+                }
             }
             return null;
         }
 
-        private static AutomationElement FindBestMatchingItemByKeyword(AutomationElementCollection items, string query)
+        private static IUIAutomationElement FindBestMatchingItemByKeyword(IUIAutomationElementArray items, int cnt, string query)
         {
-            if (items == null || items.Count == 0 || string.IsNullOrEmpty(query)) return null;
-            AutomationElement startsMatch = null;
-            AutomationElement containsMatch = null;
-            for (int i = 0; i < items.Count; i++)
+            if (items == null || cnt <= 0 || string.IsNullOrEmpty(query)) return null;
+            IUIAutomationElement startsMatch = null;
+            IUIAutomationElement containsMatch = null;
+            for (int i = 0; i < cnt; i++)
             {
                 try
                 {
-                    AutomationElement it = items[i];
-                    string nm = it.Current.Name;
+                    IUIAutomationElement it = items.GetElement(i);
+                    if (it == null) continue;
+                    string nm = GetCachedOrCurrentStringProp(it, UIA_NamePropertyId);
                     if (string.IsNullOrEmpty(nm)) continue;
                     string trimmed = nm.Trim();
                     if (trimmed.Equals(query, StringComparison.OrdinalIgnoreCase) ||
@@ -4626,15 +6702,32 @@ namespace AntigravitySidebar
             return startsMatch ?? containsMatch;
         }
 
-        private static bool TryInvokeElement(AutomationElement el)
+        private static bool TryInvokeCandidate(SidebarLinkCandidate cand)
+        {
+            try
+            {
+                if (cand.InvokePat != null)
+                {
+                    cand.InvokePat.Invoke();
+                    return true;
+                }
+            }
+            catch { }
+            return TryInvokeElement(cand.Element);
+        }
+
+        private static bool TryInvokeElement(IUIAutomationElement el)
         {
             if (el == null) return false;
             try
             {
-                object pat;
-                if (el.TryGetCurrentPattern(InvokePattern.Pattern, out pat))
+                IUIAutomationInvokePattern pat = null;
+                try { pat = el.GetCachedPattern(UIA_InvokePatternId) as IUIAutomationInvokePattern; } catch { }
+                if (pat == null)
+                    pat = el.GetCurrentPattern(UIA_InvokePatternId) as IUIAutomationInvokePattern;
+                if (pat != null)
                 {
-                    ((InvokePattern)pat).Invoke();
+                    pat.Invoke();
                     return true;
                 }
             }
@@ -4642,17 +6735,22 @@ namespace AntigravitySidebar
             return false;
         }
 
-        private static AutomationElement SafeFindFirst(AutomationElement scopeEl, Condition cond)
+        private static IUIAutomationElement SafeFindFirst(IUIAutomationElement scopeEl, IUIAutomationCondition cond)
         {
-            if (scopeEl == null) return null;
-            try { return scopeEl.FindFirst(TreeScope.Descendants, cond); }
+            if (scopeEl == null || cond == null) return null;
+            try { return scopeEl.FindFirst(TreeScope_Descendants, cond); }
             catch { return null; }
         }
 
-        private static AutomationElementCollection SafeFindAll(AutomationElement scopeEl, Condition cond)
+        private static IUIAutomationElementArray SafeFindAllBuildCache(IUIAutomationElement scopeEl, IUIAutomationCondition cond, IUIAutomationCacheRequest req)
         {
-            if (scopeEl == null) return null;
-            try { return scopeEl.FindAll(TreeScope.Descendants, cond); }
+            if (scopeEl == null || cond == null) return null;
+            try
+            {
+                if (req != null)
+                    return scopeEl.FindAllBuildCache(TreeScope_Descendants, cond, req);
+                return scopeEl.FindAll(TreeScope_Descendants, cond);
+            }
             catch { return null; }
         }
     }
@@ -4671,6 +6769,22 @@ namespace AntigravitySidebar
         private int _capW = 0;
         private int _capH = 0;
         private bool _ncDisabled = false;
+        private bool _hasPreStaged = false;
+        private Rectangle _preStagedRect = Rectangle.Empty;
+        private Rectangle _shownRect = Rectangle.Empty;
+        private long _preStagedTicks = 0;
+
+        public bool HasPreStagedSnapshot { get { return _hasPreStaged; } }
+        public Rectangle PreStagedRect { get { return _preStagedRect; } }
+        public Rectangle ShownRect { get { return _shownRect; } }
+        // CRITICAL: TryShowPreStaged uses direct Win32 SWP_SHOWWINDOW (~0.35ms) without WinForms Form.Show(),
+        // so WinForms Control.Visible stays false; Z-order & visibility checks MUST query IsNativeVisible!
+        public bool IsNativeVisible { get { return IsHandleCreated && !IsDisposed && Native.IsWindowVisible(Handle); } }
+
+        public void InvalidatePreStaged()
+        {
+            _hasPreStaged = false;
+        }
 
         protected override CreateParams CreateParams
         {
@@ -4688,7 +6802,9 @@ namespace AntigravitySidebar
         {
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
-            TopMost = true;
+            // CRITICAL: Do NOT set WinForms TopMost=true here! In .NET Framework 4.x, Form.CreateHandle() checks TopMost
+            // and calls SetWindowPos(HWND_TOPMOST) WITHOUT SWP_NOACTIVATE, stealing foreground focus before BitBlt!
+            // CreateParams already sets WS_EX_TOPMOST | WS_EX_NOACTIVATE, and FreezeRegion sets HWND_TOPMOST | SWP_NOACTIVATE.
             StartPosition = FormStartPosition.Manual;
         }
 
@@ -4713,11 +6829,11 @@ namespace AntigravitySidebar
 
         private void ReleaseBuffer()
         {
+            _hasPreStaged = false;
+            _preStagedRect = Rectangle.Empty;
             if (_memDc != IntPtr.Zero)
             {
-                if (_oldBmp != IntPtr.Zero) Native.SelectObject(_memDc, _oldBmp);
-                if (_hBmp != IntPtr.Zero) Native.DeleteObject(_hBmp);
-                Native.DeleteDC(_memDc);
+                Native.FreeGdiBitmapDc(_memDc, _hBmp, _oldBmp);
                 _memDc = IntPtr.Zero;
                 _hBmp = IntPtr.Zero;
                 _oldBmp = IntPtr.Zero;
@@ -4726,8 +6842,189 @@ namespace AntigravitySidebar
             }
         }
 
+        // Commits an off-thread captured 32-bpp DIBSection into the hidden ULW_OPAQUE kernel surface (~2.1ms on UI thread, ZERO BitBlt stall!).
+        // Takes ownership of (newMemDc, newHBmp, newOldBmp) and frees them on any failure so 0 GDI handles can ever leak.
+        public bool CommitPreStagedBuffer(Rectangle rect, IntPtr newMemDc, IntPtr newHBmp, IntPtr newOldBmp)
+        {
+            if (newMemDc == IntPtr.Zero || newHBmp == IntPtr.Zero || rect.Width <= 4 || rect.Height <= 4 || IsDisposed)
+            {
+                Native.FreeGdiBitmapDc(newMemDc, newHBmp, newOldBmp);
+                return false;
+            }
+            IntPtr h = Handle;
+            if (Native.IsWindowVisible(h))
+            {
+                Native.FreeGdiBitmapDc(newMemDc, newHBmp, newOldBmp);
+                return false;
+            }
+            if (!_ncDisabled)
+            {
+                Native.DisableDwmNcRendering(h);
+                _ncDisabled = true;
+            }
+
+            IntPtr screenDc = Native.GetDC(IntPtr.Zero);
+            if (screenDc == IntPtr.Zero)
+            {
+                Native.FreeGdiBitmapDc(newMemDc, newHBmp, newOldBmp);
+                return false;
+            }
+            try
+            {
+                var size = new Native.SIZE { cx = rect.Width, cy = rect.Height };
+                var srcPt = new Native.POINT { X = 0, Y = 0 };
+                var parkedPt = new Native.POINT { X = 32000, Y = 32000 };
+                var blend = new Native.BLENDFUNCTION
+                {
+                    BlendOp = Native.AC_SRC_OVER,
+                    BlendFlags = 0,
+                    SourceConstantAlpha = 255,
+                    AlphaFormat = 0
+                };
+                if (!Native.UpdateLayeredWindow(h, screenDc, ref parkedPt, ref size, newMemDc, ref srcPt, 0, ref blend, Native.ULW_OPAQUE))
+                {
+                    Native.FreeGdiBitmapDc(newMemDc, newHBmp, newOldBmp);
+                    return false;
+                }
+
+                if (_memDc != IntPtr.Zero)
+                    Native.FreeGdiBitmapDc(_memDc, _hBmp, _oldBmp);
+
+                _memDc = newMemDc;
+                _hBmp = newHBmp;
+                _oldBmp = newOldBmp;
+                _capW = rect.Width;
+                _capH = rect.Height;
+                _preStagedRect = rect;
+                _shownRect = Rectangle.Empty;
+                _preStagedTicks = Stopwatch.GetTimestamp();
+                _hasPreStaged = true;
+                return true;
+            }
+            catch
+            {
+                if (_memDc != newMemDc)
+                    Native.FreeGdiBitmapDc(newMemDc, newHBmp, newOldBmp);
+                return false;
+            }
+            finally
+            {
+                Native.ReleaseDC(IntPtr.Zero, screenDc);
+            }
+        }
+
+        // Pre-captures clean desktop into _memDc AND pre-uploads the ULW_OPAQUE kernel surface while hidden at (32000,32000).
+        // Kept public for direct synchronous tests; live daemon uses background CaptureScreenRegionOffThread + CommitPreStagedBuffer!
+        public bool PreStageRegion(Rectangle rect)
+        {
+            if (rect.Width <= 4 || rect.Height <= 4 || IsDisposed) return false;
+            IntPtr h = Handle;
+            if (Native.IsWindowVisible(h)) return false;
+            if (!_ncDisabled)
+            {
+                Native.DisableDwmNcRendering(h);
+                _ncDisabled = true;
+            }
+
+            IntPtr screenDc = Native.GetDC(IntPtr.Zero);
+            if (screenDc == IntPtr.Zero) return false;
+            try
+            {
+                EnsureBuffer(screenDc, rect.Width, rect.Height);
+                if (_memDc == IntPtr.Zero || _hBmp == IntPtr.Zero) return false;
+                Native.BitBlt(_memDc, 0, 0, rect.Width, rect.Height, screenDc, rect.Left, rect.Top, Native.SRCCOPY);
+
+                var size = new Native.SIZE { cx = rect.Width, cy = rect.Height };
+                var srcPt = new Native.POINT { X = 0, Y = 0 };
+                var parkedPt = new Native.POINT { X = 32000, Y = 32000 };
+                var blend = new Native.BLENDFUNCTION
+                {
+                    BlendOp = Native.AC_SRC_OVER,
+                    BlendFlags = 0,
+                    SourceConstantAlpha = 255,
+                    AlphaFormat = 0
+                };
+                if (!Native.UpdateLayeredWindow(h, screenDc, ref parkedPt, ref size, _memDc, ref srcPt, 0, ref blend, Native.ULW_OPAQUE))
+                {
+                    _hasPreStaged = false;
+                    return false;
+                }
+                _preStagedRect = rect;
+                _shownRect = Rectangle.Empty;
+                _preStagedTicks = Stopwatch.GetTimestamp();
+                _hasPreStaged = true;
+                return true;
+            }
+            catch
+            {
+                _hasPreStaged = false;
+                return false;
+            }
+            finally
+            {
+                Native.ReleaseDC(IntPtr.Zero, screenDc);
+            }
+        }
+
+        public bool TryShowPreStaged(Rectangle rect, int maxAgeMs)
+        {
+            if (!_hasPreStaged || IsDisposed || _memDc == IntPtr.Zero || _preStagedRect != rect)
+                return false;
+            if (maxAgeMs > 0 && maxAgeMs < int.MaxValue)
+            {
+                double ageMs = (Stopwatch.GetTimestamp() - _preStagedTicks) * 1000.0 / Stopwatch.Frequency;
+                if (ageMs < 0 || ageMs > maxAgeMs)
+                {
+                    _hasPreStaged = false;
+                    return false;
+                }
+            }
+
+            _hasPreStaged = false;
+            IntPtr h = Handle;
+            if (Native.SetWindowPos(h, Native.HWND_TOPMOST, rect.Left, rect.Top, rect.Width, rect.Height, Native.SWP_SHOWWINDOW | Native.SWP_NOACTIVATE))
+            {
+                _shownRect = rect;
+                return true;
+            }
+            return false;
+        }
+
+        public bool TryShowPreStagedFast(out Rectangle shownRect)
+        {
+            shownRect = Rectangle.Empty;
+            if (!_hasPreStaged || IsDisposed || _memDc == IntPtr.Zero || _preStagedRect.Width <= 4 || _preStagedRect.Height <= 4)
+                return false;
+            Rectangle r = _preStagedRect;
+            if (TryShowPreStaged(r, int.MaxValue))
+            {
+                shownRect = r;
+                return true;
+            }
+            return false;
+        }
+
+        // Parks an unclaimed anticipatory curtain back to (32000,32000) WITHOUT freeing its ULW_OPAQUE kernel surface,
+        // so the clean pre-staged snapshot stays armed for instant 0.35ms re-show!
+        public void ParkKeepPreStaged()
+        {
+            _shownRect = Rectangle.Empty;
+            if (IsHandleCreated && !IsDisposed)
+                Native.SetWindowPos(Handle, IntPtr.Zero, 32000, 32000, 0, 0, Native.SWP_HIDEWINDOW | Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+            if (Visible && !IsDisposed) Hide();
+            _hasPreStaged = !IsDisposed && (_memDc != IntPtr.Zero) && (_hBmp != IntPtr.Zero) && (_preStagedRect.Width > 4) && (_preStagedRect.Height > 4);
+        }
+
         public void FreezeRegion(Rectangle rect)
         {
+            bool dummyVis;
+            FreezeRegion(rect, IntPtr.Zero, out dummyVis);
+        }
+
+        public void FreezeRegion(Rectangle rect, IntPtr checkVisibleAfterBltHwnd, out bool wasVisibleAfterBlt)
+        {
+            _hasPreStaged = false;
+            wasVisibleAfterBlt = false;
             if (rect.Width <= 4 || rect.Height <= 4) return;
             IntPtr h = Handle;
             if (!_ncDisabled)
@@ -4741,6 +7038,8 @@ namespace AntigravitySidebar
             {
                 EnsureBuffer(screenDc, rect.Width, rect.Height);
                 Native.BitBlt(_memDc, 0, 0, rect.Width, rect.Height, screenDc, rect.Left, rect.Top, Native.SRCCOPY);
+                if (checkVisibleAfterBltHwnd != IntPtr.Zero && Native.IsWindowVisible(checkVisibleAfterBltHwnd))
+                    wasVisibleAfterBlt = true;
 
                 var size = new Native.SIZE { cx = rect.Width, cy = rect.Height };
                 var srcPt = new Native.POINT { X = 0, Y = 0 };
@@ -4763,6 +7062,7 @@ namespace AntigravitySidebar
                     Native.UpdateLayeredWindow(h, screenDc, ref dstPt, ref size, _memDc, ref srcPt, 0, ref blend, Native.ULW_OPAQUE);
                 }
                 Native.SetWindowPos(h, Native.HWND_TOPMOST, rect.Left, rect.Top, rect.Width, rect.Height, Native.SWP_SHOWWINDOW | Native.SWP_NOACTIVATE);
+                _shownRect = rect;
             }
             finally
             {
@@ -4775,6 +7075,8 @@ namespace AntigravitySidebar
 
         public void InstantHideAndFreeBuffer()
         {
+            _hasPreStaged = false;
+            _shownRect = Rectangle.Empty;
             if (IsHandleCreated && !IsDisposed)
                 Native.SetWindowPos(Handle, IntPtr.Zero, 32000, 32000, 0, 0, Native.SWP_HIDEWINDOW | Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
             if (Visible && !IsDisposed) Hide();
@@ -4783,6 +7085,8 @@ namespace AntigravitySidebar
 
         public void InstantHide()
         {
+            _hasPreStaged = false;
+            _shownRect = Rectangle.Empty;
             if (IsHandleCreated && !IsDisposed)
                 Native.SetWindowPos(Handle, IntPtr.Zero, 32000, 32000, 0, 0, Native.SWP_HIDEWINDOW | Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
             if (Visible && !IsDisposed) Hide();
@@ -4806,12 +7110,18 @@ namespace AntigravitySidebar
     internal sealed class MessageHostControl : Control
     {
         public event Action HotkeyPressed;
+        public event Action PreStageRequested;
 
         protected override void WndProc(ref Message m)
         {
             if (m.Msg == Native.WM_HOTKEY || m.Msg == Native.WM_APP_TOGGLE)
             {
                 if (HotkeyPressed != null) HotkeyPressed();
+                return;
+            }
+            if (m.Msg == Native.WM_APP_PRESTAGE)
+            {
+                if (PreStageRequested != null) PreStageRequested();
                 return;
             }
             base.WndProc(ref m);
@@ -5388,19 +7698,25 @@ namespace AntigravitySidebar
 
         private readonly EventWaitHandle _toggleEvent;
         private readonly EventWaitHandle _exitEvent;
+        private readonly EventWaitHandle _perfEvent;
         private readonly bool _startHidden;
+        private readonly uint _selfPid = (uint)Process.GetCurrentProcess().Id;
         private readonly MessageHostControl _marshalCtrl;
         private readonly Thread _signalThread;
         private readonly System.Windows.Forms.Timer _watchTimer;
+        private System.Windows.Forms.Timer _focusLostVerifyTimer;
         private readonly ManualResetEventSlim _titleChangedSignal = new ManualResetEventSlim(false);
         private readonly Stopwatch _openWatch = new Stopwatch();
         private readonly Stopwatch _lastToggleWatch = new Stopwatch();
         private readonly Stopwatch _busyWatch = new Stopwatch();
         private readonly Stopwatch _guardDebounceWatch = new Stopwatch();
+        private readonly Stopwatch _postSwitchGraceWatch = new Stopwatch();
 
         private string _registeredHotkeySpec = string.Empty;
         private bool _hotkeyRegistered = false;
         private Native.LowLevelMouseProc _mouseHookDelegate;
+        private IntPtr _mouseThunkCode = IntPtr.Zero;
+        private IntPtr _mouseThunkData = IntPtr.Zero;
         private IntPtr _mouseHook = IntPtr.Zero;
         private Thread _mouseHookThread;
         private uint _mouseHookThreadId = 0;
@@ -5409,14 +7725,19 @@ namespace AntigravitySidebar
         private volatile bool _bypassMouseForGame = false;
         private volatile bool _bypassMouseForDesktopAgy = false;
         private bool _passThroughXButton = false;
-        private volatile IntPtr _lastNonAgyHwnd = IntPtr.Zero;
 
         private ProjectStripBar _bar;
         private SwitchCurtainForm _curtain;
         private SidebarSettingsForm _settingsForm;
         private ContextMenuStrip _barContextMenu;
         private FileSystemWatcher _configWatcher;
+        private FileSystemWatcher _projectsFileWatcher;
+        private FileSystemWatcher _protoFileWatcher;
+        private FileSystemWatcher _projectsJsonDirWatcher;
         private int _configReloadPending = 0;
+        private int _projectsReloadPending = 0;
+        private volatile bool _projectsDirty = false;
+        private volatile bool _projectsWatchersComplete = false;
         private Native.SavedState _savedState;
 
         private volatile IntPtr _hwnd = IntPtr.Zero;
@@ -5437,13 +7758,35 @@ namespace AntigravitySidebar
         private Native.WinEventDelegate _coldCatchDelegate;
         private IntPtr _hookColdCatch = IntPtr.Zero;
         private volatile IntPtr _coldCaughtHwnd = IntPtr.Zero;
+        private readonly HashSet<IntPtr> _warmDesktopHwnds = new HashSet<IntPtr>();
+        private readonly StringBuilder _guardClsBuf = new StringBuilder(64);
+        private readonly Stopwatch _desktopShieldWatch = new Stopwatch();
+        private volatile bool _desktopShieldActive = false;
+        private volatile IntPtr _desktopShieldHwnd = IntPtr.Zero;
+        private volatile IntPtr _activeShieldCloakedHwnd = IntPtr.Zero;
+        private volatile bool _activeShieldAddedLayered = false;
+        private int _desktopShieldGen = 0;
+        private int _curtainOwnerGen = 0;
+        private int _windowStateHealGen = 0;
+        private int _latchedForceResetMax = 0;
+        private volatile bool _desktopColdPreStageArmed = false;
+        private volatile bool _mouseHookPreStageInstalled = false;
+        private volatile int _lastPreStagePostTick = 0;
+        private int _preStageScheduleGen = 0;
+        private int _bgPreStageInFlight = 0;
+        private Rectangle _cachedPreStageWorkRect = Rectangle.Empty;
+        private volatile bool _prePoppedCurtainActive = false;
+        private int _prePoppedCurtainGen = 0;
+        private System.Windows.Forms.Timer _prePopSafetyTimer;
 
         private volatile bool _sidebarOpen = false;
-        private bool _wasMinimizedFromSidebar = false;
+        private IntPtr _minimizedFromSidebarHwnd = IntPtr.Zero;
         private bool _isPinned = false;
         private bool _hasAcquiredFocusSinceOpen = false;
         private bool _openedViaColdLaunch = false;
         private int _dockTargetX, _dockTargetY, _dockActualW, _dockActualH;
+        private int _slideAnimGen = 0;
+        private volatile bool _slideAnimRunning = false;
         private volatile bool _isBusy = false;
         private volatile bool _isSwitchingProject = false;
         private volatile bool _isModalUiOpen = false;
@@ -5453,7 +7796,6 @@ namespace AntigravitySidebar
         private volatile bool _expectingTitleChange = false;
         private volatile string _oldTitleBeforeSwitch = string.Empty;
         private bool _disposed = false;
-        private int _focusLostStreakMs = 0;
         private int _tickCount = 0;
 
         private DateTime _configLastWriteUtc = DateTime.MinValue;
@@ -5468,41 +7810,86 @@ namespace AntigravitySidebar
         private string _lastObservedWinTitle = string.Empty;
         private readonly Dictionary<string, string> _lastSeenConvByProject = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-        public SidebarDaemon(EventWaitHandle toggleEvent, EventWaitHandle exitEvent, bool startHidden)
+        public SidebarDaemon(EventWaitHandle toggleEvent, EventWaitHandle exitEvent, EventWaitHandle perfEvent, bool startHidden)
         {
             _toggleEvent = toggleEvent;
             _exitEvent = exitEvent;
+            _perfEvent = perfEvent;
             _startHidden = startHidden;
 
             // Hidden message host whose handle receives direct WM_HOTKEY (<1ms) and marshals background signals
             _marshalCtrl = new MessageHostControl();
             _marshalCtrl.HotkeyPressed += HandleToggle;
+            _marshalCtrl.PreStageRequested += OnMousePreStageRequested;
             _marshalHwnd = _marshalCtrl.Handle;
 
-            _savedState = Native.LoadState();
-            if (_savedState != null && _savedState.LastHwnd != 0)
+            // Pre-warm _curtain HWND (0 KB GDI buffer while hidden at 32000,32000) so EVENT_OBJECT_CREATE never pays WinForms CreateHandle() cost!
+            _curtain = new SwitchCurtainForm();
+            IntPtr warmCurtainHwnd = _curtain.Handle;
+            if (warmCurtainHwnd != IntPtr.Zero)
+                _curtain.InstantHideAndFreeBuffer();
+
+            _prePopSafetyTimer = new System.Windows.Forms.Timer { Interval = 950 };
+            _prePopSafetyTimer.Tick += delegate
             {
-                IntPtr cachedH = new IntPtr(_savedState.LastHwnd);
-                if (Native.IsValidAntigravityWindow(cachedH))
-                {
-                    _hwnd = cachedH;
-                    uint cPid;
-                    Native.GetWindowThreadProcessId(cachedH, out cPid);
-                    _agyPid = cPid;
-                    UiaProjectSwitcher.WarmUpAccessibilityAsync(cachedH);
-                }
-            }
+                _prePopSafetyTimer.Stop();
+                RetractPrePoppedCurtainKeepSnapshot();
+            };
+
+            _focusLostVerifyTimer = new System.Windows.Forms.Timer { Interval = 35 };
+            _focusLostVerifyTimer.Tick += OnFocusLostVerifyTick;
+
+            _savedState = Native.LoadState();
+            Native.HealSavedStateIfPseudoMax(_savedState);
+            SeedExistingWarmAntigravityWindows(startHidden);
             ReloadFilesIfChanged(force: true);
+            foreach (IntPtr warmH in _warmDesktopHwnds)
+            {
+                if (Native.IsZoomed(warmH) || (startHidden && !Native.IsWindowTopMost(warmH)))
+                    RescueDesktopWindowIfNeeded(warmH);
+            }
+            if (_hwnd == IntPtr.Zero || !Native.IsCurrentlyDockedSidebar(_hwnd))
+                Native.HealElectronWindowStateFile(_savedState, forceResetIfUnmaximizedFromSidebar: _minimizedFromSidebarHwnd != IntPtr.Zero);
+            PreJitColdLaunchPaths();
             RefreshMouseBypassFlags(Native.GetForegroundWindow());
             SyncRegisteredHotkey();
+            SyncPreStageArmState(scheduleBaselineCapture: _warmDesktopHwnds.Count == 0);
             SyncMouseHook();
             InstallDesktopGuardHook();
             InstallConfigWatcher();
+            InstallProjectWatchers();
 
-            _watchTimer = new System.Windows.Forms.Timer { Interval = 80 };
+            // Event-driven focus/move/route hooks handle <0.5ms realtime transitions; 1200ms timer is strictly a 0.00%-CPU safety watchdog!
+            _watchTimer = new System.Windows.Forms.Timer { Interval = 1200 };
             _watchTimer.Tick += OnWatchTick;
 
             _signalThread = new Thread(WaitSignalLoop) { IsBackground = true };
+        }
+
+        private void ArmFocusLostVerifyTimer(int intervalMs)
+        {
+            if (_disposed || _focusLostVerifyTimer == null) return;
+            _focusLostVerifyTimer.Stop();
+            _focusLostVerifyTimer.Interval = Math.Max(15, intervalMs);
+            _focusLostVerifyTimer.Start();
+        }
+
+        private void StopFocusLostVerifyTimer()
+        {
+            if (_focusLostVerifyTimer != null)
+                _focusLostVerifyTimer.Stop();
+        }
+
+        private void OnFocusLostVerifyTick(object sender, EventArgs e)
+        {
+            StopFocusLostVerifyTimer();
+            if (_disposed || !_sidebarOpen || _isBusy || _isSwitchingProject || !Native.HideOnFocusLost || _isPinned || _isModalUiOpen)
+                return;
+            IntPtr curFg = Native.GetForegroundWindow();
+            if (!IsFocusInsideSidebarFamily(curFg))
+            {
+                CloseSidebar(restorePrevFocus: false);
+            }
         }
 
         // Zero-CPU background watcher so manual edits to config.ini apply immediately even while standby!
@@ -5521,6 +7908,113 @@ namespace AntigravitySidebar
                 _configWatcher.EnableRaisingEvents = true;
             }
             catch { }
+        }
+
+        // Zero-CPU background watchers for agyhub_summaries_proto.pb, projects/*.json, and projects.txt
+        // so HandleToggle & OnProjectClicked read pre-parsed project snapshots in ~2ns with ZERO critical-path disk I/O!
+        private void InstallProjectWatchers()
+        {
+            bool protoOk = false;
+            try
+            {
+                if (Directory.Exists(Native.BaseDir))
+                {
+                    _projectsFileWatcher = new FileSystemWatcher(Native.BaseDir, "projects.txt");
+                    _projectsFileWatcher.NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName;
+                    FileSystemEventHandler onChg = delegate { ScheduleBackgroundProjectsReload(); };
+                    RenamedEventHandler onRen = delegate { ScheduleBackgroundProjectsReload(); };
+                    _projectsFileWatcher.Changed += onChg;
+                    _projectsFileWatcher.Created += onChg;
+                    _projectsFileWatcher.Renamed += onRen;
+                    _projectsFileWatcher.EnableRaisingEvents = true;
+                }
+            }
+            catch { }
+
+            try
+            {
+                string protoDir = Path.GetDirectoryName(Native.AntigravitySummariesProtoFile);
+                string protoName = Path.GetFileName(Native.AntigravitySummariesProtoFile);
+                if (!string.IsNullOrEmpty(protoDir) && Directory.Exists(protoDir))
+                {
+                    _protoFileWatcher = new FileSystemWatcher(protoDir, protoName);
+                    _protoFileWatcher.NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName;
+                    FileSystemEventHandler onChg = delegate { ScheduleBackgroundProjectsReload(); };
+                    RenamedEventHandler onRen = delegate { ScheduleBackgroundProjectsReload(); };
+                    _protoFileWatcher.Changed += onChg;
+                    _protoFileWatcher.Created += onChg;
+                    _protoFileWatcher.Renamed += onRen;
+                    _protoFileWatcher.EnableRaisingEvents = true;
+                    protoOk = true;
+                }
+            }
+            catch { }
+
+            try
+            {
+                if (Directory.Exists(Native.AntigravityProjectsConfigDir))
+                {
+                    _projectsJsonDirWatcher = new FileSystemWatcher(Native.AntigravityProjectsConfigDir, "*.json");
+                    _projectsJsonDirWatcher.NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName;
+                    FileSystemEventHandler onChg = delegate { ScheduleBackgroundProjectsReload(); };
+                    RenamedEventHandler onRen = delegate { ScheduleBackgroundProjectsReload(); };
+                    _projectsJsonDirWatcher.Changed += onChg;
+                    _projectsJsonDirWatcher.Created += onChg;
+                    _projectsJsonDirWatcher.Deleted += onChg;
+                    _projectsJsonDirWatcher.Renamed += onRen;
+                    _projectsJsonDirWatcher.EnableRaisingEvents = true;
+                }
+            }
+            catch { }
+
+            _projectsWatchersComplete = protoOk;
+        }
+
+        private void ScheduleBackgroundProjectsReload()
+        {
+            if (_disposed) return;
+            _projectsDirty = true;
+            if (Interlocked.CompareExchange(ref _projectsReloadPending, 1, 0) != 0) return;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                Thread.Sleep(65);
+                Interlocked.Exchange(ref _projectsReloadPending, 0);
+                if (_disposed) return;
+                try
+                {
+                    DateTime aw;
+                    long alen;
+                    bool hasAutoStamp = Native.GetAutoProjectsFileStamp(out aw, out alen);
+                    DateTime pw = File.Exists(Native.ProjectsFile) ? File.GetLastWriteTimeUtc(Native.ProjectsFile) : DateTime.MinValue;
+                    bool curAuto = Native.AutoSyncTopProjects;
+                    int curCount = Native.AutoProjectCount;
+                    List<ProjectEntry> parsed = Native.LoadEffectiveProjects();
+
+                    SafeBeginInvoke(() =>
+                    {
+                        if (_disposed) return;
+                        if (hasAutoStamp) { _autoProjLastWriteUtc = aw; _autoProjLastLength = alen; }
+                        if (pw != DateTime.MinValue) _projectsLastWriteUtc = pw;
+                        _lastLoadedAutoSync = curAuto;
+                        _lastLoadedAutoCount = curCount;
+                        _projectsDirty = false;
+
+                        bool visDiff = !Native.AreProjectListsEqual(_projects, parsed);
+                        bool routeDiff = visDiff || !Native.AreProjectListsRoutingEqual(_projects, parsed);
+                        if (routeDiff)
+                            _projects = parsed;
+                        if (visDiff && _sidebarOpen && _bar != null && !_bar.IsDisposed)
+                        {
+                            _bar.UpdateProjects(_projects);
+                            if (Native.IsWindow(_hwnd))
+                                _bar.SyncActiveState(_cachedRoute, Native.GetTitle(_hwnd), redrawIfChanged: true);
+                        }
+                        if (routeDiff && _sidebarOpen && Native.IsWindow(_hwnd))
+                            UiaProjectSwitcher.RefreshHotIndexAsync(_hwnd);
+                    });
+                }
+                catch { }
+            });
         }
 
         private void ScheduleConfigReload()
@@ -5548,8 +8042,96 @@ namespace AntigravitySidebar
             });
         }
 
-        // Permanent 0%-CPU foreground, un-minimize & tray-show guard: whenever Antigravity is opened/restored OUTSIDE our sidebar trigger
-        // (desktop icon, taskbar, tray), automatically rescue it from Electron's saved narrow bounds & heal NormalRect!
+        private void SeedExistingWarmAntigravityWindows(bool startHidden)
+        {
+            _warmDesktopHwnds.Clear();
+            if (_savedState != null && _savedState.MinSidebarHwnd != 0)
+            {
+                IntPtr minH = new IntPtr(_savedState.MinSidebarHwnd);
+                if (Native.IsValidAntigravityWindow(minH) &&
+                    (Native.IsIconic(minH) || !Native.IsWindowVisible(minH) || Native.IsWindowParkedOffscreen(minH)))
+                {
+                    _minimizedFromSidebarHwnd = minH;
+                }
+                else
+                {
+                    _savedState.MinSidebarHwnd = 0;
+                }
+            }
+
+            List<IntPtr> existing = Native.EnumerateLiveAntigravityMainWindows();
+            for (int i = 0; i < existing.Count; i++)
+            {
+                IntPtr eh = existing[i];
+                if (Native.IsWindowVisible(eh) && !Native.IsIconic(eh) && !Native.IsWindowParkedOffscreen(eh) && eh != _minimizedFromSidebarHwnd)
+                    _warmDesktopHwnds.Add(eh);
+            }
+
+            IntPtr best = Native.FindAntigravityWindow(_savedState);
+            if (best != IntPtr.Zero)
+            {
+                _hwnd = best;
+                if (Native.IsWindowVisible(best) && !Native.IsIconic(best) && !Native.IsWindowParkedOffscreen(best) && best != _minimizedFromSidebarHwnd)
+                    _warmDesktopHwnds.Add(best);
+                uint cPid;
+                Native.GetWindowThreadProcessId(best, out cPid);
+                _agyPid = cPid;
+                // Do NOT activate Chromium Blink Accessibility while in standby on Desktop Antigravity (0% AX serialization tax during desktop streaming!);
+                // OpenSidebar pre-warms Blink AX & hot COM index on demand when the sidebar actually opens!
+                if (!startHidden)
+                    UiaProjectSwitcher.WarmUpAccessibilityAsync(best, trimIdleAfter: false);
+            }
+        }
+
+        private void SetMinimizedFromSidebarHwnd(IntPtr h)
+        {
+            _minimizedFromSidebarHwnd = h;
+            if (_savedState != null)
+            {
+                long nextVal = h.ToInt64();
+                if (_savedState.MinSidebarHwnd != nextVal)
+                {
+                    _savedState.MinSidebarHwnd = nextVal;
+                    Native.SaveStateAsync(_savedState);
+                }
+            }
+        }
+
+        private void ScheduleHealElectronWindowState(bool forceResetMax, int delay1Ms, int delay2Ms, int delay3Ms = 0)
+        {
+            if (forceResetMax)
+                Interlocked.Exchange(ref _latchedForceResetMax, 1);
+
+            int gen = Interlocked.Increment(ref _windowStateHealGen);
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                int[] delays = new int[] { delay1Ms, delay2Ms, delay3Ms };
+                int elapsed = 0;
+                for (int i = 0; i < delays.Length; i++)
+                {
+                    int target = delays[i];
+                    if (target <= 0 || (i > 0 && target <= elapsed)) continue;
+                    Thread.Sleep(target - elapsed);
+                    elapsed = target;
+                    if (_disposed || gen != Volatile.Read(ref _windowStateHealGen)) return;
+
+                    bool isLastPass = (i == delays.Length - 1) || (delays[i + 1] <= elapsed);
+                    bool effectiveForce = forceResetMax || (Volatile.Read(ref _latchedForceResetMax) != 0);
+                    if (isLastPass)
+                        Interlocked.Exchange(ref _latchedForceResetMax, 0);
+
+                    SafeBeginInvoke(() =>
+                    {
+                        if (!_disposed && !_sidebarOpen && !_isBusy && !_desktopShieldActive)
+                            Native.HealElectronWindowStateFile(_savedState, effectiveForce);
+                    });
+                }
+            });
+        }
+
+        // Permanent 0%-CPU foreground, un-minimize, create, destroy, show & hide guard:
+        // intercepts cold-starting Desktop Antigravity windows BEFORE ShowWindow (plus tray SW_HIDE/SW_SHOW cycles)
+        // to eliminate both the narrow sidebar outline AND the #000000/#262626 black boot flash!
         private void InstallDesktopGuardHook()
         {
             UnhookDesktopGuard();
@@ -5561,11 +8143,11 @@ namespace AntigravitySidebar
             _hookDesktopUnmin = Native.SetWinEventHook(
                 Native.EVENT_SYSTEM_MINIMIZEEND,
                 Native.EVENT_SYSTEM_MINIMIZEEND,
-                IntPtr.Zero, _desktopGuardDelegate, 0, 0, Native.WINEVENT_OUTOFCONTEXT);
+                IntPtr.Zero, _desktopGuardDelegate, 0, 0, Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
             _hookDesktopShow = Native.SetWinEventHook(
-                Native.EVENT_OBJECT_SHOW,
-                Native.EVENT_OBJECT_SHOW,
-                IntPtr.Zero, _desktopGuardDelegate, 0, 0, Native.WINEVENT_OUTOFCONTEXT);
+                Native.EVENT_OBJECT_CREATE,
+                Native.EVENT_OBJECT_HIDE,
+                IntPtr.Zero, _desktopGuardDelegate, 0, 0, Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
         }
 
         private void UnhookDesktopGuard()
@@ -5589,7 +8171,7 @@ namespace AntigravitySidebar
 
         private void RescueDesktopWindowIfNeeded(IntPtr targetHwnd)
         {
-            if (_sidebarOpen || _isBusy || _disposed || targetHwnd == IntPtr.Zero || !Native.IsWindow(targetHwnd)) return;
+            if (_sidebarOpen || _isBusy || _desktopShieldActive || _disposed || targetHwnd == IntPtr.Zero || !Native.IsWindow(targetHwnd)) return;
             if (!Native.IsMainAppWindowStyle(targetHwnd)) return;
             if (!Native.IsWindowVisible(targetHwnd) || Native.IsIconic(targetHwnd)) return;
 
@@ -5597,7 +8179,7 @@ namespace AntigravitySidebar
             var wp = new Native.WINDOWPLACEMENT { length = Marshal.SizeOf(typeof(Native.WINDOWPLACEMENT)) };
             if (!Native.GetWindowPlacement(targetHwnd, ref wp)) return;
 
-            Native.RECT desktopRect = (_savedState != null && _savedState.HasPlacement)
+            Native.RECT desktopRect = (_savedState != null && _savedState.HasPlacement && Native.IsCleanDesktopNormalRectOnOwnMonitor(_savedState.NormalRect, hMon))
                 ? _savedState.NormalRect
                 : Native.BuildDefaultNormalRect(hMon);
 
@@ -5615,9 +8197,9 @@ namespace AntigravitySidebar
                     : Native.SW_SHOWNORMAL;
                 Native.SetWindowPlacement(targetHwnd, ref wp);
             }
-            else if (Native.IsZoomed(targetHwnd) && !Native.IsPlausibleDesktopNormalRect(wp.rcNormalPosition, hMon))
+            else if (Native.IsZoomed(targetHwnd) && !Native.IsCleanDesktopNormalRect(wp.rcNormalPosition, hMon))
             {
-                // Already maximized, silently heal stale narrow/offscreen rcNormalPosition (Electron sometimes rewrites norm on SW_RESTORE/MAXIMIZE!)
+                // Already maximized, silently heal stale narrow/offscreen/pseudo-max rcNormalPosition (Electron sometimes rewrites norm on SW_RESTORE/MAXIMIZE!)
                 wp.rcNormalPosition = desktopRect;
                 Native.SetWindowPlacement(targetHwnd, ref wp);
             }
@@ -5629,58 +8211,1638 @@ namespace AntigravitySidebar
             {
                 _bypassMouseForGame = false;
                 _bypassMouseForDesktopAgy = false;
+                UpdateMouseThunkArmFlag();
                 return;
             }
             _bypassMouseForGame = (fgHwnd != IntPtr.Zero) && Native.PauseMouseInFullscreenGame && Native.IsFullscreenGameWindow(fgHwnd);
             _bypassMouseForDesktopAgy = IsDesktopAntigravityForegroundCore(fgHwnd);
+            UpdateMouseThunkArmFlag();
+        }
+
+        private static Rectangle GetWorkAreaForRect(Native.RECT preferredRect, IntPtr fallbackHwnd)
+        {
+            IntPtr hMon = IntPtr.Zero;
+            if (preferredRect.Right > preferredRect.Left && preferredRect.Bottom > preferredRect.Top)
+                hMon = Native.ResolveMonitorForRect(preferredRect, IntPtr.Zero);
+            if (hMon == IntPtr.Zero && fallbackHwnd != IntPtr.Zero && Native.IsWindow(fallbackHwnd))
+                hMon = Native.MonitorFromWindow(fallbackHwnd, Native.MONITOR_DEFAULTTONEAREST);
+            if (hMon == IntPtr.Zero)
+            {
+                Native.POINT cpt;
+                Native.GetCursorPos(out cpt);
+                hMon = Native.MonitorFromPoint(cpt, Native.MONITOR_DEFAULTTONEAREST);
+            }
+
+            var mi = new Native.MONITORINFO { cbSize = Marshal.SizeOf(typeof(Native.MONITORINFO)) };
+            if (Native.GetMonitorInfo(hMon, ref mi))
+            {
+                return new Rectangle(
+                    mi.rcWork.Left,
+                    mi.rcWork.Top,
+                    mi.rcWork.Right - mi.rcWork.Left,
+                    mi.rcWork.Bottom - mi.rcWork.Top);
+            }
+            return Screen.PrimaryScreen.WorkingArea;
+        }
+
+        private Rectangle GetTargetDesktopWorkArea(IntPtr targetHwnd)
+        {
+            bool hasSaved = (_savedState != null && _savedState.HasPlacement);
+            Native.RECT pref = hasSaved ? _savedState.NormalRect : new Native.RECT();
+            if (_minimizedFromSidebarHwnd == IntPtr.Zero)
+            {
+                IntPtr hintMon = IntPtr.Zero;
+                if (pref.Right > pref.Left && pref.Bottom > pref.Top)
+                    hintMon = Native.ResolveMonitorForRect(pref, IntPtr.Zero);
+                if (hintMon == IntPtr.Zero && targetHwnd != IntPtr.Zero && Native.IsWindow(targetHwnd))
+                    hintMon = Native.MonitorFromWindow(targetHwnd, Native.MONITOR_DEFAULTTONEAREST);
+                if (hintMon == IntPtr.Zero)
+                {
+                    Native.POINT cpt;
+                    if (Native.GetCursorPos(out cpt))
+                        hintMon = Native.MonitorFromPoint(cpt, Native.MONITOR_DEFAULTTONEAREST);
+                }
+                bool jsonHasMax, jsonIsMax, jsonRectClean, jsonRectPseudoMax;
+                Native.RECT jsonPxRect;
+                if (Native.TryReadElectronWindowStateSummary(hintMon, out jsonHasMax, out jsonIsMax, out jsonPxRect, out jsonRectClean, out jsonRectPseudoMax))
+                {
+                    if (jsonHasMax && jsonRectClean)
+                        pref = jsonPxRect;
+                }
+            }
+            return GetWorkAreaForRect(pref, targetHwnd);
+        }
+
+        private static bool HasVisibleTopLevelClass(string className)
+        {
+            IntPtr cur = IntPtr.Zero;
+            for (int guard = 0; guard < 16; guard++)
+            {
+                cur = Native.FindWindowEx(IntPtr.Zero, cur, className, null);
+                if (cur == IntPtr.Zero) break;
+                if (Native.IsWindowVisible(cur))
+                {
+                    Native.RECT r;
+                    if (Native.GetWindowRect(cur, out r) && (r.Right - r.Left) > 4 && (r.Bottom - r.Top) > 4)
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        // Fast <4us kernel class-atom probe for WS_EX_NOACTIVATE menus/flyouts/Alt+Tab overlays that never become GetForegroundWindow()
+        private static bool HasVisiblePopupOrFlyoutWindow()
+        {
+            return HasVisibleTopLevelClass("#32768") ||
+                   HasVisibleTopLevelClass("Xaml_WindowedPopupClass") ||
+                   HasVisibleTopLevelClass("TopLevelWindowForOverflowXamlIsland") ||
+                   HasVisibleTopLevelClass("NotifyIconOverflowWindow") ||
+                   HasVisibleTopLevelClass("XamlExplorerHostIslandWindow") ||
+                   HasVisibleTopLevelClass("MultitaskingViewFrame") ||
+                   HasVisibleTopLevelClass("Shell_InputSwitchTopLevelWindow");
+        }
+
+        private static bool IsTaskbarWindowClass(string c)
+        {
+            return c.Equals("Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) ||
+                   c.Equals("Shell_SecondaryTrayWnd", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool IsShellFlyoutOrMenuClass(string c)
+        {
+            return c.Equals("#32768", StringComparison.OrdinalIgnoreCase) ||
+                   c.Equals("Xaml_WindowedPopupClass", StringComparison.OrdinalIgnoreCase) ||
+                   c.Equals("TopLevelWindowForOverflowXamlIsland", StringComparison.OrdinalIgnoreCase) ||
+                   c.Equals("NotifyIconOverflowWindow", StringComparison.OrdinalIgnoreCase) ||
+                   c.Equals("Electron_NotifyIconHostWindow", StringComparison.OrdinalIgnoreCase) ||
+                   c.Equals("Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase) ||
+                   c.Equals("XamlExplorerHostIslandWindow", StringComparison.OrdinalIgnoreCase) ||
+                   c.Equals("MultitaskingViewFrame", StringComparison.OrdinalIgnoreCase) ||
+                   c.Equals("Shell_InputSwitchTopLevelWindow", StringComparison.OrdinalIgnoreCase) ||
+                   c.IndexOf("XamlIsland", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   c.IndexOf("JumpView", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        private static bool IsShellFlyoutOrMenuWindow(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return false;
+            var cls = new StringBuilder(96);
+            Native.GetClassName(hwnd, cls, cls.Capacity);
+            if (IsShellFlyoutOrMenuClass(cls.ToString()))
+                return true;
+            IntPtr root = Native.GetAncestor(hwnd, Native.GA_ROOTOWNER);
+            if (root != IntPtr.Zero && root != hwnd)
+            {
+                cls.Length = 0;
+                Native.GetClassName(root, cls, cls.Capacity);
+                if (IsShellFlyoutOrMenuClass(cls.ToString()))
+                    return true;
+            }
+            return false;
+        }
+
+        private void PreJitColdLaunchPaths()
+        {
+            try
+            {
+                Native.IsAntigravityProcessFast((uint)Process.GetCurrentProcess().Id);
+                Native.IsMainAppWindowStyle(_marshalHwnd);
+                Type dt = typeof(SidebarDaemon);
+                Type ct = typeof(SwitchCurtainForm);
+                Type nt = typeof(Native);
+                string[] daemonMethods = new string[]
+                {
+                    "OnGlobalDesktopGuardEvent",
+                    "TryPrePopCurtain",
+                    "TryAdoptOrPopPreStagedCurtainFast",
+                    "TryAdoptOrShowPreStagedCurtainWithGen",
+                    "RetractPrePoppedCurtainKeepSnapshot",
+                    "ParkCurtainIfGenKeepPreStaged",
+                    "StartDesktopColdLaunchShield",
+                    "StartDesktopWarmRestoreShield",
+                    "EnsureCurtainTopMost",
+                    "HandleToggle",
+                    "OpenSidebar",
+                    "CloseSidebar",
+                    "MoveSidebarPairStep",
+                    "OnProjectClicked",
+                    "IsFocusInsideSidebarFamily"
+                };
+                for (int i = 0; i < daemonMethods.Length; i++)
+                {
+                    var mi = dt.GetMethod(daemonMethods[i], System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
+                    if (mi != null) RuntimeHelpers.PrepareMethod(mi.MethodHandle);
+                }
+                string[] curtainMethods = new string[] { "TryShowPreStaged", "TryShowPreStagedFast", "ParkKeepPreStaged", "CommitPreStagedBuffer" };
+                for (int i = 0; i < curtainMethods.Length; i++)
+                {
+                    var mi = ct.GetMethod(curtainMethods[i], System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public);
+                    if (mi != null) RuntimeHelpers.PrepareMethod(mi.MethodHandle);
+                }
+                string[] nativeMethods = new string[] { "IsAntigravityProcessFast", "IsMainAppWindowStyle" };
+                for (int i = 0; i < nativeMethods.Length; i++)
+                {
+                    var mi = nt.GetMethod(nativeMethods[i], System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
+                    if (mi != null) RuntimeHelpers.PrepareMethod(mi.MethodHandle);
+                }
+            }
+            catch { }
+        }
+
+        private void RefreshCachedPreStageWorkRect()
+        {
+            try
+            {
+                Rectangle r = GetTargetDesktopWorkArea(IntPtr.Zero);
+                if (r.Width > 4 && r.Height > 4)
+                    _cachedPreStageWorkRect = r;
+            }
+            catch { }
+        }
+
+        private void OnMousePreStageRequested()
+        {
+            if (_disposed || !_desktopColdPreStageArmed || _sidebarOpen || _isBusy || _desktopShieldActive || _prePoppedCurtainActive)
+                return;
+            // CRITICAL FOR 165Hz ZERO-FLASH:
+            // NEVER run synchronous 43ms BitBlt on the UI thread during a mouse click (which blocks EVENT_OBJECT_CREATE when waking warm tray Antigravity)!
+            // When a clean snapshot is already armed, defer background refresh by 135ms so 0 CPU/GPU/DWM/UI work happens during window launch!
+            bool alreadyHasSnapshot = (_curtain != null && !_curtain.IsDisposed && _curtain.HasPreStagedSnapshot);
+            ScheduleBackgroundPreStage(alreadyHasSnapshot ? 135 : 0);
+        }
+
+        private void ScheduleBackgroundPreStage(int delayMs)
+        {
+            if (_disposed || !_desktopColdPreStageArmed || _sidebarOpen || _isBusy || _desktopShieldActive)
+                return;
+
+            int schedGen = Interlocked.Increment(ref _preStageScheduleGen);
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                if (delayMs > 0)
+                    Thread.Sleep(delayMs);
+                if (_disposed || schedGen != Volatile.Read(ref _preStageScheduleGen))
+                    return;
+
+                if (Interlocked.CompareExchange(ref _bgPreStageInFlight, 1, 0) != 0)
+                    return;
+
+                try
+                {
+                    while (!_disposed)
+                    {
+                        int activeGen = Volatile.Read(ref _preStageScheduleGen);
+                        if (!_desktopColdPreStageArmed || _sidebarOpen || _isBusy || _desktopShieldActive || _prePoppedCurtainActive)
+                            return;
+                        if (Native.HasAnyVisibleMainAntigravityWindow())
+                            return;
+
+                        Rectangle capRect = _cachedPreStageWorkRect;
+                        if (capRect.Width <= 4 || capRect.Height <= 4)
+                        {
+                            try { capRect = GetTargetDesktopWorkArea(IntPtr.Zero); }
+                            catch { return; }
+                        }
+                        if (capRect.Width <= 4 || capRect.Height <= 4)
+                            return;
+
+                        IntPtr bgDc, bgBmp, bgOld;
+                        if (!Native.CaptureScreenRegionOffThread(capRect, out bgDc, out bgBmp, out bgOld))
+                            return;
+
+                        // Abort & discard immediately if Antigravity started emerging or a menu popped up DURING the 40ms off-thread BitBlt!
+                        if (_disposed || !_desktopColdPreStageArmed || _sidebarOpen || _isBusy || _desktopShieldActive ||
+                            _prePoppedCurtainActive || Native.HasAnyVisibleMainAntigravityWindow())
+                        {
+                            Native.FreeGdiBitmapDc(bgDc, bgBmp, bgOld);
+                            return;
+                        }
+
+                        IntPtr handoffDc = bgDc, handoffBmp = bgBmp, handoffOld = bgOld;
+                        Rectangle handoffRect = capRect;
+                        bool marshaled = TryBeginInvoke(() =>
+                        {
+                            if (_disposed || !_desktopColdPreStageArmed || _sidebarOpen || _isBusy || _desktopShieldActive || _prePoppedCurtainActive)
+                            {
+                                Native.FreeGdiBitmapDc(handoffDc, handoffBmp, handoffOld);
+                                return;
+                            }
+                            PruneDeadWarmDesktopHwnds();
+                            if (_warmDesktopHwnds.Count > 0)
+                            {
+                                Native.FreeGdiBitmapDc(handoffDc, handoffBmp, handoffOld);
+                                SyncPreStageArmState(scheduleBaselineCapture: false);
+                                return;
+                            }
+                            if (_curtain == null || _curtain.IsDisposed)
+                                _curtain = new SwitchCurtainForm();
+                            if (_curtain.IsNativeVisible)
+                            {
+                                Native.FreeGdiBitmapDc(handoffDc, handoffBmp, handoffOld);
+                                return;
+                            }
+                            IntPtr fg = Native.GetForegroundWindow();
+                            if (IsShellFlyoutOrMenuWindow(fg) || HasVisiblePopupOrFlyoutWindow() || Native.HasAnyVisibleMainAntigravityWindow())
+                            {
+                                Native.FreeGdiBitmapDc(handoffDc, handoffBmp, handoffOld);
+                                return;
+                            }
+                            _cachedPreStageWorkRect = handoffRect;
+                            _curtain.CommitPreStagedBuffer(handoffRect, handoffDc, handoffBmp, handoffOld);
+                        });
+                        if (!marshaled)
+                        {
+                            Native.FreeGdiBitmapDc(handoffDc, handoffBmp, handoffOld);
+                            return;
+                        }
+
+                        if (activeGen == Volatile.Read(ref _preStageScheduleGen))
+                            break;
+                    }
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _bgPreStageInFlight, 0);
+                }
+            });
+        }
+
+        private void SyncPreStageArmState(bool scheduleBaselineCapture)
+        {
+            PruneDeadWarmDesktopHwnds();
+            bool shouldArm = !_disposed && !_sidebarOpen && !_isBusy && !_desktopShieldActive && (_warmDesktopHwnds.Count == 0);
+            _desktopColdPreStageArmed = shouldArm;
+            if (!shouldArm)
+            {
+                Interlocked.Increment(ref _preStageScheduleGen);
+                _prePoppedCurtainActive = false;
+                _prePoppedCurtainGen = 0;
+                if (_prePopSafetyTimer != null) _prePopSafetyTimer.Stop();
+                if (!_desktopShieldActive && !_isBusy && !_isSwitchingProject &&
+                    _curtain != null && !_curtain.IsDisposed && (_curtain.HasPreStagedSnapshot || _curtain.IsNativeVisible))
+                {
+                    _curtain.InstantHideAndFreeBuffer();
+                }
+            }
+            else
+            {
+                RefreshCachedPreStageWorkRect();
+                if (scheduleBaselineCapture)
+                {
+                    ScheduleBackgroundPreStage(210);
+                }
+            }
+            SyncMouseHook();
+        }
+
+        // Anticipatory 0.35ms curtain lock: raises the pre-uploaded ULW_OPAQUE curtain BEFORE Electron even calls CreateWindowExW(Chrome_WidgetWin_1)!
+        private bool TryPrePopCurtain(int safetyTimeoutMs)
+        {
+            if (_disposed || !_desktopColdPreStageArmed || _sidebarOpen || _isBusy || _desktopShieldActive)
+                return false;
+            if (_curtain == null || _curtain.IsDisposed)
+                return false;
+            if (_prePoppedCurtainActive && _curtain.IsNativeVisible)
+            {
+                if (_prePopSafetyTimer != null)
+                {
+                    _prePopSafetyTimer.Stop();
+                    _prePopSafetyTimer.Interval = Math.Max(120, safetyTimeoutMs);
+                    _prePopSafetyTimer.Start();
+                }
+                EnsureCurtainTopMost();
+                return true;
+            }
+            if (!_curtain.HasPreStagedSnapshot)
+                return false;
+
+            int nextGen = Interlocked.Increment(ref _curtainOwnerGen);
+            Rectangle shownR;
+            if (_curtain.TryShowPreStagedFast(out shownR))
+            {
+                _prePoppedCurtainActive = true;
+                _prePoppedCurtainGen = nextGen;
+                if (_prePopSafetyTimer != null)
+                {
+                    _prePopSafetyTimer.Stop();
+                    _prePopSafetyTimer.Interval = Math.Max(120, safetyTimeoutMs);
+                    _prePopSafetyTimer.Start();
+                }
+                return true;
+            }
+            return false;
+        }
+
+        private void RetractPrePoppedCurtainKeepSnapshot()
+        {
+            if (!_prePoppedCurtainActive)
+                return;
+            int gen = _prePoppedCurtainGen;
+            _prePoppedCurtainActive = false;
+            _prePoppedCurtainGen = 0;
+            if (_prePopSafetyTimer != null) _prePopSafetyTimer.Stop();
+            ParkCurtainIfGenKeepPreStaged(gen);
+        }
+
+        private void ParkCurtainIfGenKeepPreStaged(int expectedGen)
+        {
+            if (expectedGen <= 0 || expectedGen != Volatile.Read(ref _curtainOwnerGen))
+                return;
+            try
+            {
+                if (_curtain != null && !_curtain.IsDisposed)
+                    _curtain.ParkKeepPreStaged();
+            }
+            catch { }
+        }
+
+        private bool TryAdoptOrPopPreStagedCurtainFast(out int gen, out Rectangle shownRect)
+        {
+            gen = 0;
+            shownRect = Rectangle.Empty;
+            if (_curtain == null || _curtain.IsDisposed)
+                return false;
+
+            if (_prePoppedCurtainActive && _curtain.IsNativeVisible)
+            {
+                if (_prePopSafetyTimer != null) _prePopSafetyTimer.Stop();
+                gen = _prePoppedCurtainGen;
+                _prePoppedCurtainActive = false;
+                _prePoppedCurtainGen = 0;
+                shownRect = _curtain.ShownRect;
+                EnsureCurtainTopMost();
+                return shownRect.Width > 4 && shownRect.Height > 4;
+            }
+
+            _prePoppedCurtainActive = false;
+            _prePoppedCurtainGen = 0;
+            if (!_curtain.HasPreStagedSnapshot)
+                return false;
+
+            int nextGen = Interlocked.Increment(ref _curtainOwnerGen);
+            if (_curtain.TryShowPreStagedFast(out shownRect))
+            {
+                if (_prePopSafetyTimer != null) _prePopSafetyTimer.Stop();
+                gen = nextGen;
+                return true;
+            }
+            return false;
+        }
+
+        private bool TryAdoptOrShowPreStagedCurtainWithGen(Rectangle rect, out int gen)
+        {
+            gen = 0;
+            if (_curtain == null || _curtain.IsDisposed)
+                return false;
+
+            if (_prePoppedCurtainActive && _curtain.IsNativeVisible)
+            {
+                int adoptedGen = _prePoppedCurtainGen;
+                _prePoppedCurtainActive = false;
+                _prePoppedCurtainGen = 0;
+                if (_prePopSafetyTimer != null) _prePopSafetyTimer.Stop();
+                if (_curtain.ShownRect == rect)
+                {
+                    gen = adoptedGen;
+                    EnsureCurtainTopMost();
+                    return true;
+                }
+                ParkCurtainIfGenKeepPreStaged(adoptedGen);
+            }
+
+            if (!_curtain.HasPreStagedSnapshot)
+                return false;
+            int nextGen = Interlocked.Increment(ref _curtainOwnerGen);
+            if (_curtain.TryShowPreStaged(rect, int.MaxValue))
+            {
+                if (_prePopSafetyTimer != null) _prePopSafetyTimer.Stop();
+                gen = nextGen;
+                return true;
+            }
+            return false;
+        }
+
+        private int FreezeCurtainWithGen(Rectangle rect)
+        {
+            bool dummyVis;
+            return FreezeCurtainWithGen(rect, IntPtr.Zero, out dummyVis);
+        }
+
+        private int FreezeCurtainWithGen(Rectangle rect, IntPtr checkVisibleAfterBltHwnd, out bool wasVisibleAfterBlt)
+        {
+            wasVisibleAfterBlt = false;
+            int gen = Interlocked.Increment(ref _curtainOwnerGen);
+            try
+            {
+                if (rect.Width <= 4 || rect.Height <= 4) return gen;
+                if (_curtain == null || _curtain.IsDisposed) _curtain = new SwitchCurtainForm();
+                _curtain.FreezeRegion(rect, checkVisibleAfterBltHwnd, out wasVisibleAfterBlt);
+            }
+            catch { }
+            return gen;
+        }
+
+        private void HideCurtainIfGen(int expectedGen, bool freeBuffer)
+        {
+            if (expectedGen <= 0 || expectedGen != Volatile.Read(ref _curtainOwnerGen))
+                return;
+            try
+            {
+                if (_curtain != null && !_curtain.IsDisposed)
+                {
+                    if (freeBuffer) _curtain.InstantHideAndFreeBuffer();
+                    else _curtain.InstantHide();
+                }
+            }
+            catch { }
+            if (freeBuffer)
+                Native.FreeProbeScratchBuffer();
+        }
+
+        private void EnsureCurtainTopMost()
+        {
+            try
+            {
+                if (_curtain != null && !_curtain.IsDisposed && _curtain.IsNativeVisible)
+                    Native.SetWindowPos(_curtain.Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+            }
+            catch { }
+        }
+
+        private static void ResolveTargetDesktopPlacement(
+            IntPtr targetHwnd,
+            bool hasSaved,
+            bool savedWasMax,
+            Native.RECT savedNorm,
+            out Native.RECT desktopRect,
+            out bool wantMaximized)
+        {
+            IntPtr hMon;
+            if (hasSaved && savedNorm.Right > savedNorm.Left)
+            {
+                var mid = new Native.POINT
+                {
+                    X = (savedNorm.Left + savedNorm.Right) / 2,
+                    Y = (savedNorm.Top + savedNorm.Bottom) / 2
+                };
+                hMon = Native.MonitorFromPoint(mid, Native.MONITOR_DEFAULTTONEAREST);
+            }
+            else
+            {
+                hMon = Native.MonitorFromWindow(targetHwnd, Native.MONITOR_DEFAULTTONEAREST);
+            }
+
+            desktopRect = (hasSaved && Native.IsCleanDesktopNormalRect(savedNorm, hMon))
+                ? savedNorm
+                : Native.BuildDefaultNormalRect(hMon);
+            wantMaximized = (!hasSaved || savedWasMax);
+        }
+
+        private static void ApplyTargetDesktopPlacementStatic(
+            IntPtr targetHwnd,
+            Native.RECT desktopRect,
+            bool wantMaximized,
+            bool syncNormalBoundsFirst)
+        {
+            if (targetHwnd == IntPtr.Zero || !Native.IsWindow(targetHwnd)) return;
+            try
+            {
+                Native.SetRoundedCorners(targetHwnd);
+
+                int dw = Math.Max(640, desktopRect.Right - desktopRect.Left);
+                int dh = Math.Max(360, desktopRect.Bottom - desktopRect.Top);
+
+                var wp = new Native.WINDOWPLACEMENT { length = Marshal.SizeOf(typeof(Native.WINDOWPLACEMENT)) };
+                bool hasWp = Native.GetWindowPlacement(targetHwnd, ref wp);
+                IntPtr curWinMon = Native.MonitorFromWindow(targetHwnd, Native.MONITOR_DEFAULTTONEAREST);
+                IntPtr targetMon = Native.ResolveMonitorForRect(desktopRect, curWinMon);
+                bool curZoomed = Native.IsZoomed(targetHwnd);
+                bool curIconic = Native.IsIconic(targetHwnd);
+                bool isHidden = !Native.IsWindowVisible(targetHwnd);
+                Native.RECT curVis = Native.GetVisibleRect(targetHwnd);
+                bool offscreenOrWrongMon = (curVis.Left >= 24000 || curVis.Top >= 24000) ||
+                                           Native.IsRectOffscreenParked(curVis, targetMon) ||
+                                           (curWinMon != targetMon);
+                bool normAlreadyClean = hasWp && Native.IsCleanDesktopNormalRect(wp.rcNormalPosition, targetMon);
+                bool visAlreadyClean = !isHidden && !curIconic && !offscreenOrWrongMon &&
+                                       (curZoomed || Native.IsCleanDesktopNormalRect(curVis, targetMon));
+
+                if ((syncNormalBoundsFirst && (!normAlreadyClean || !visAlreadyClean)) || offscreenOrWrongMon)
+                {
+                    // Push normal desktop bounds on targetMon first (essential both to purge Electron's cached narrow bounds
+                    // AND to un-park from (32000,32000) back onto targetMon before SW_SHOWMAXIMIZED runs!)
+                    if ((curZoomed || curIconic) && hasWp)
+                    {
+                        wp.flags = 0;
+                        wp.rcNormalPosition = desktopRect;
+                        wp.showCmd = Native.SW_SHOWNORMAL;
+                        Native.SetWindowPlacement(targetHwnd, ref wp);
+                    }
+                    uint preFlags = Native.SWP_NOACTIVATE | ((!wantMaximized && !Native.IsWindowVisible(targetHwnd)) ? Native.SWP_SHOWWINDOW : 0);
+                    Native.SetWindowPos(targetHwnd, Native.HWND_NOTOPMOST, desktopRect.Left, desktopRect.Top, dw, dh, preFlags);
+                    hasWp = Native.GetWindowPlacement(targetHwnd, ref wp);
+                }
+
+                if (hasWp && (!normAlreadyClean || (wantMaximized != Native.IsZoomed(targetHwnd)) || Native.IsIconic(targetHwnd) || !Native.IsWindowVisible(targetHwnd) || offscreenOrWrongMon))
+                {
+                    wp.flags = 0;
+                    wp.rcNormalPosition = desktopRect;
+                    wp.showCmd = wantMaximized ? Native.SW_SHOWMAXIMIZED : Native.SW_SHOWNORMAL;
+                    Native.SetWindowPlacement(targetHwnd, ref wp);
+                }
+
+                uint showIfHidden = !Native.IsWindowVisible(targetHwnd) ? Native.SWP_SHOWWINDOW : 0;
+                if (!wantMaximized && (!normAlreadyClean || !visAlreadyClean || curZoomed || showIfHidden != 0))
+                    Native.SetWindowPos(targetHwnd, Native.HWND_NOTOPMOST, desktopRect.Left, desktopRect.Top, dw, dh, Native.SWP_NOACTIVATE | showIfHidden);
+                else
+                    Native.SetWindowPos(targetHwnd, Native.HWND_NOTOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE | showIfHidden);
+            }
+            catch { }
+        }
+
+        private static bool NeedsDesktopPlacementCorrectionStatic(IntPtr targetHwnd, bool wantMaximized)
+        {
+            return NeedsDesktopPlacementCorrectionStatic(targetHwnd, new Native.RECT(), wantMaximized);
+        }
+
+        private static bool NeedsDesktopPlacementCorrectionStatic(IntPtr targetHwnd, Native.RECT desktopRect, bool wantMaximized)
+        {
+            if (targetHwnd == IntPtr.Zero || !Native.IsWindow(targetHwnd)) return false;
+            if (!Native.IsWindowVisible(targetHwnd)) return true;
+            bool zoomed = Native.IsZoomed(targetHwnd);
+            if (wantMaximized && !zoomed) return true;
+            if (!wantMaximized && zoomed) return true;
+            IntPtr curMon = Native.MonitorFromWindow(targetHwnd, Native.MONITOR_DEFAULTTONEAREST);
+            IntPtr targetMon = Native.ResolveMonitorForRect(desktopRect, curMon);
+            Native.RECT vis = Native.GetVisibleRect(targetHwnd);
+            if (vis.Left >= 24000 || vis.Top >= 24000 || Native.IsRectOffscreenParked(vis, targetMon))
+                return true;
+            if (wantMaximized && desktopRect.Right > desktopRect.Left && curMon != targetMon)
+                return true;
+            if (!zoomed && Native.IsCurrentlyDockedSidebar(targetHwnd))
+                return true;
+            return false;
+        }
+
+        // Zero-outline, zero-ghost, zero-black-flash cold-start pipeline for Desktop Antigravity:
+        //   1. <36us QueryFullProcessImageName catches Chrome_WidgetWin_1 at EVENT_OBJECT_CREATE before ShowWindow
+        //   2. If ShowWindow/SW_MAXIMIZE already started a Win11 uDWM.dll opening storyboard, aborts & evicts the detached
+        //      storyboard via SWP_HIDEWINDOW + (32000,32000) + DwmFlush() BEFORE BitBlt (proven MaxChannelDiff=0 cross-process!)
+        //   3. Consults window_state.json + SavedState so cold-boot pre-maximize curZoomed==false at +36ms NEVER cancels maximization!
+        //   4. Reveals in 1 VSync frame once ProbeDesktopColdWindowPainted confirms main right-pane greeting/body has hydrated!
+        private void StartDesktopColdLaunchShield(IntPtr targetHwnd, uint targetPid, bool preShownFast, int preShownGen, Rectangle preShownRect)
+        {
+            int myShieldGen = Interlocked.Increment(ref _desktopShieldGen);
+            bool wasFromMinSidebar = (_minimizedFromSidebarHwnd == targetHwnd);
+            if (wasFromMinSidebar) SetMinimizedFromSidebarHwnd(IntPtr.Zero);
+
+            _warmDesktopHwnds.Add(targetHwnd);
+            _desktopShieldActive = true;
+            _desktopShieldHwnd = targetHwnd;
+            _desktopShieldWatch.Restart();
+            _hwnd = targetHwnd;
+            if (targetPid != 0) _agyPid = targetPid;
+            _desktopColdPreStageArmed = false;
+            Interlocked.Increment(ref _preStageScheduleGen);
+            if (_prePopSafetyTimer != null) _prePopSafetyTimer.Stop();
+            _prePoppedCurtainActive = false;
+            _prePoppedCurtainGen = 0;
+
+            // Capture initial monitor & bounds BEFORE any off-screen park so multi-monitor placement is 100% preserved!
+            IntPtr initMon = Native.MonitorFromWindow(targetHwnd, Native.MONITOR_DEFAULTTONEAREST);
+            Native.RECT initR;
+            bool hasInitR = Native.GetWindowRect(targetHwnd, out initR);
+            Native.RECT initVis = Native.GetVisibleRect(targetHwnd);
+            bool initZoomed = Native.IsZoomed(targetHwnd);
+
+            bool hasSaved = (_savedState != null && _savedState.HasPlacement);
+            bool savedWasMax = (_savedState == null || !_savedState.HasPlacement || _savedState.WasMaximized);
+            Native.RECT savedNorm = hasSaved ? _savedState.NormalRect : new Native.RECT();
+
+            Native.RECT desktopRect;
+            bool wantMaximized;
+            ResolveTargetDesktopPlacement(targetHwnd, hasSaved, savedWasMax, savedNorm, out desktopRect, out wantMaximized);
+
+            bool didRescueBadBounds = wasFromMinSidebar;
+            if (!wasFromMinSidebar)
+            {
+                bool jsonHasMax, jsonIsMax, jsonRectClean, jsonRectPseudoMax;
+                Native.RECT jsonPxRect;
+                if (Native.TryReadElectronWindowStateSummary(initMon, out jsonHasMax, out jsonIsMax, out jsonPxRect, out jsonRectClean, out jsonRectPseudoMax))
+                {
+                    if (jsonHasMax && jsonIsMax)
+                    {
+                        wantMaximized = true;
+                        if (jsonRectClean) desktopRect = jsonPxRect;
+                        else if (jsonRectPseudoMax) didRescueBadBounds = true;
+                    }
+                    else if (jsonHasMax && !jsonIsMax)
+                    {
+                        if (jsonRectClean)
+                        {
+                            wantMaximized = false;
+                            desktopRect = jsonPxRect;
+                        }
+                        else
+                        {
+                            didRescueBadBounds = true;
+                            if (jsonRectPseudoMax) wantMaximized = true;
+                        }
+                    }
+                }
+            }
+
+            Rectangle curtainRect = GetWorkAreaForRect(desktopRect, targetHwnd);
+            _cachedPreStageWorkRect = curtainRect;
+
+            bool alreadyVis = Native.IsWindowVisible(targetHwnd);
+            int parkedByUsState = 0; // 1 while hidden/parked by us before worker thread restores it
+            int cloakedState = 0; // 1 while LWA_ALPHA=0 is active (mutated on worker thread + Interlocked)
+            int addedLayeredState = 0; // 1 if we added WS_EX_LAYERED
+            int myCurtainGen = 0;
+
+            IntPtr targetDesktopMon = Native.ResolveMonitorForRect(desktopRect, initMon);
+
+            // FAST PATH (~0.35ms or ALREADY ON SCREEN at t = -100ms via Layer 2 anticipatory pre-pop!):
+            bool usedPreStaged = false;
+            if (preShownFast && preShownGen > 0)
+            {
+                if (preShownRect == curtainRect && _curtain != null && !_curtain.IsDisposed && _curtain.IsNativeVisible)
+                {
+                    usedPreStaged = true;
+                    myCurtainGen = preShownGen;
+                }
+                else
+                {
+                    ParkCurtainIfGenKeepPreStaged(preShownGen);
+                }
+            }
+            if (!usedPreStaged)
+            {
+                usedPreStaged = TryAdoptOrShowPreStagedCurtainWithGen(curtainRect, out myCurtainGen);
+            }
+
+            if (usedPreStaged)
+            {
+                try
+                {
+                    Native.SetDwmTransitionsDisabled(targetHwnd, true);
+                    Native.SuppressWindowBorder(targetHwnd);
+                    EnsureCurtainTopMost();
+                    if (initMon != targetDesktopMon && alreadyVis)
+                    {
+                        Native.SetWindowPos(targetHwnd, IntPtr.Zero, 32000, 32000, 0, 0, Native.SWP_HIDEWINDOW | Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+                        Interlocked.Exchange(ref parkedByUsState, 1);
+                    }
+                }
+                catch { }
+            }
+            else if (!alreadyVis)
+            {
+                bool racedDuringBitBlt;
+                myCurtainGen = FreezeCurtainWithGen(curtainRect, targetHwnd, out racedDuringBitBlt);
+                try
+                {
+                    if (racedDuringBitBlt)
+                    {
+                        Native.SetDwmTransitionsDisabled(targetHwnd, true);
+                        Native.SuppressWindowBorder(targetHwnd);
+                        Native.SetWindowPos(targetHwnd, IntPtr.Zero, 32000, 32000, 0, 0, Native.SWP_HIDEWINDOW | Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+                        Interlocked.Exchange(ref parkedByUsState, 1);
+                        alreadyVis = true;
+                        if (_curtain != null && !_curtain.IsDisposed)
+                            _curtain.InstantHide();
+                        Native.DwmFlush();
+                        if (_curtain != null && !_curtain.IsDisposed)
+                            _curtain.FreezeRegion(curtainRect);
+                    }
+                    else
+                    {
+                        if (Native.IsWindowVisible(targetHwnd))
+                            alreadyVis = true;
+                        Native.SetDwmTransitionsDisabled(targetHwnd, true);
+                        Native.SuppressWindowBorder(targetHwnd);
+                    }
+                }
+                catch { }
+            }
+            else
+            {
+                try
+                {
+                    Native.SetDwmTransitionsDisabled(targetHwnd, true);
+                    Native.SuppressWindowBorder(targetHwnd);
+                    Native.SetWindowPos(targetHwnd, IntPtr.Zero, 32000, 32000, 0, 0, Native.SWP_HIDEWINDOW | Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+                    Interlocked.Exchange(ref parkedByUsState, 1);
+                    Native.DwmFlush();
+                }
+                catch { }
+                myCurtainGen = FreezeCurtainWithGen(curtainRect);
+            }
+
+            bool needCrossMonitorCloak = !usedPreStaged || (initMon != targetDesktopMon);
+
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    if (_disposed || myShieldGen != Volatile.Read(ref _desktopShieldGen) || _sidebarOpen || _isBusy || !Native.IsWindow(targetHwnd))
+                        return;
+
+                    // Configure targetHwnd off the UI thread while opaque HWND_TOPMOST _curtain is ALREADY locked over rcWork!
+                    // When usedPreStaged && same monitor, skip WS_EX_LAYERED toggle completely (zero WM_STYLECHANGING stall, zero DirectComposition surface rebuild)!
+                    try
+                    {
+                        Native.SetDwmTransitionsDisabled(targetHwnd, true);
+                        Native.SuppressWindowBorder(targetHwnd);
+                        if (needCrossMonitorCloak)
+                        {
+                            int origEx = Native.GetWindowLong(targetHwnd, Native.GWL_EXSTYLE);
+                            if ((origEx & Native.WS_EX_LAYERED) == 0)
+                            {
+                                Native.SetWindowLong(targetHwnd, Native.GWL_EXSTYLE, origEx | Native.WS_EX_LAYERED);
+                                Interlocked.Exchange(ref addedLayeredState, 1);
+                            }
+                            Native.SetLayeredWindowAttributes(targetHwnd, 0, 0, Native.LWA_ALPHA);
+                            Interlocked.Exchange(ref cloakedState, 1);
+                            _activeShieldAddedLayered = (Volatile.Read(ref addedLayeredState) != 0);
+                            _activeShieldCloakedHwnd = targetHwnd;
+                        }
+
+                        if (Volatile.Read(ref parkedByUsState) != 0 && Native.IsWindow(targetHwnd))
+                        {
+                            if (initZoomed || wantMaximized)
+                            {
+                                ApplyTargetDesktopPlacementStatic(targetHwnd, desktopRect, wantMaximized: true, syncNormalBoundsFirst: true);
+                            }
+                            else if (hasInitR && Native.IsCleanDesktopNormalRect(initVis, initMon))
+                            {
+                                int iw = Math.Max(640, initR.Right - initR.Left);
+                                int ih = Math.Max(360, initR.Bottom - initR.Top);
+                                Native.SetWindowPos(targetHwnd, Native.HWND_NOTOPMOST, initR.Left, initR.Top, iw, ih, Native.SWP_SHOWWINDOW | Native.SWP_NOACTIVATE);
+                            }
+                            else
+                            {
+                                didRescueBadBounds = true;
+                                int dw = Math.Max(640, desktopRect.Right - desktopRect.Left);
+                                int dh = Math.Max(360, desktopRect.Bottom - desktopRect.Top);
+                                Native.SetWindowPos(targetHwnd, Native.HWND_NOTOPMOST, desktopRect.Left, desktopRect.Top, dw, dh, Native.SWP_SHOWWINDOW | Native.SWP_NOACTIVATE);
+                            }
+                            Interlocked.Exchange(ref parkedByUsState, 0);
+                            SafeBeginInvoke(EnsureCurtainTopMost);
+                        }
+                        else if (!alreadyVis && !Native.IsWindowVisible(targetHwnd) && hasInitR && !Native.IsCleanDesktopNormalRect(initR, initMon))
+                        {
+                            didRescueBadBounds = true;
+                            int dw = Math.Max(640, desktopRect.Right - desktopRect.Left);
+                            int dh = Math.Max(360, desktopRect.Bottom - desktopRect.Top);
+                            Native.SetWindowPos(targetHwnd, IntPtr.Zero, desktopRect.Left, desktopRect.Top, dw, dh, Native.SWP_NOACTIVATE | Native.SWP_NOZORDER);
+                        }
+                    }
+                    catch { }
+
+                    var visSw = Stopwatch.StartNew();
+                    bool becameVis = alreadyVis;
+                    while (!becameVis && visSw.ElapsedMilliseconds < 3600 && !_disposed)
+                    {
+                        if (myShieldGen != Volatile.Read(ref _desktopShieldGen) || _sidebarOpen || _isBusy) return;
+                        if (!Native.IsWindow(targetHwnd)) break;
+                        if (Native.IsWindowVisible(targetHwnd))
+                        {
+                            becameVis = true;
+                            break;
+                        }
+                        Thread.Sleep(3);
+                    }
+
+                    if (!Native.IsWindow(targetHwnd) || !becameVis || _disposed ||
+                        myShieldGen != Volatile.Read(ref _desktopShieldGen) || _sidebarOpen || _isBusy)
+                    {
+                        return;
+                    }
+
+                    // Wait up to 125ms off the UI thread for Electron's createWindow() (4x WebContentsView + win.maximize()) to complete
+                    // so we NEVER block our UI message pump on cross-process SetWindowPos while Electron's constructor is busy!
+                    var settleMaxSw = Stopwatch.StartNew();
+                    while (settleMaxSw.ElapsedMilliseconds < 125 && !_disposed)
+                    {
+                        if (myShieldGen != Volatile.Read(ref _desktopShieldGen) || _sidebarOpen || _isBusy || !Native.IsWindow(targetHwnd))
+                            return;
+                        if (wantMaximized && Native.IsZoomed(targetHwnd))
+                            break;
+                        if (!wantMaximized && settleMaxSw.ElapsedMilliseconds >= 28)
+                            break;
+                        Thread.Sleep(3);
+                    }
+
+                    if (!Native.IsWindow(targetHwnd) || _disposed ||
+                        myShieldGen != Volatile.Read(ref _desktopShieldGen) || _sidebarOpen || _isBusy)
+                    {
+                        return;
+                    }
+
+                    try
+                    {
+                        IntPtr curMon = Native.MonitorFromWindow(targetHwnd, Native.MONITOR_DEFAULTTONEAREST);
+                        IntPtr targetMon = Native.ResolveMonitorForRect(desktopRect, curMon);
+                        bool curZoomed = Native.IsZoomed(targetHwnd);
+                        bool curIconic = Native.IsIconic(targetHwnd);
+                        Native.RECT curVis = Native.GetVisibleRect(targetHwnd);
+                        bool curOffscreen = (curVis.Left >= 24000 || curVis.Top >= 24000) || Native.IsRectOffscreenParked(curVis, targetMon);
+                        var curWp = new Native.WINDOWPLACEMENT { length = Marshal.SizeOf(typeof(Native.WINDOWPLACEMENT)) };
+                        bool hasWp = Native.GetWindowPlacement(targetHwnd, ref curWp);
+
+                        if (curZoomed)
+                        {
+                            wantMaximized = true;
+                            if (!didRescueBadBounds && !wasFromMinSidebar && !curOffscreen && hasWp && Native.IsCleanDesktopNormalRect(curWp.rcNormalPosition, curMon))
+                                desktopRect = curWp.rcNormalPosition;
+                        }
+                        else if (!wantMaximized && !didRescueBadBounds && !wasFromMinSidebar && !curIconic && !curOffscreen &&
+                                 Native.IsCleanDesktopNormalRect(curVis, curMon))
+                        {
+                            // Preserve user's genuine unmaximized / Win+Right 50% snap desktop placement,
+                            // while NEVER letting cold-boot pre-maximize curZoomed==false cancel wantMaximized==true!
+                            Native.RECT curFull;
+                            if (hasWp && Native.IsCleanDesktopNormalRect(curWp.rcNormalPosition, curMon))
+                                desktopRect = curWp.rcNormalPosition;
+                            else if (Native.GetWindowRect(targetHwnd, out curFull) && Native.IsCleanDesktopNormalRect(curFull, curMon))
+                                desktopRect = curFull;
+                            else
+                                desktopRect = curVis;
+                        }
+                        else
+                        {
+                            didRescueBadBounds = true;
+                        }
+
+                        ApplyTargetDesktopPlacementStatic(targetHwnd, desktopRect, wantMaximized, syncNormalBoundsFirst: true);
+                        Native.SetWindowBorderColor(targetHwnd, null);
+                        Native.SafeUncloakAndRestoreWindow(targetHwnd, stripLayered: Interlocked.Exchange(ref addedLayeredState, 0) != 0, restoreDwmTransitions: false);
+                        Interlocked.Exchange(ref cloakedState, 0);
+                        if (_activeShieldCloakedHwnd == targetHwnd) _activeShieldCloakedHwnd = IntPtr.Zero;
+                        SafeBeginInvoke(EnsureCurtainTopMost);
+                    }
+                    catch { }
+
+                    if (_disposed || myShieldGen != Volatile.Read(ref _desktopShieldGen) || _sidebarOpen || _isBusy || !Native.IsWindow(targetHwnd))
+                        return;
+
+                    if (Volatile.Read(ref cloakedState) != 0)
+                    {
+                        Native.SafeUncloakAndRestoreWindow(targetHwnd, stripLayered: Interlocked.Exchange(ref addedLayeredState, 0) != 0, restoreDwmTransitions: false);
+                        Interlocked.Exchange(ref cloakedState, 0);
+                        if (_activeShieldCloakedHwnd == targetHwnd) _activeShieldCloakedHwnd = IntPtr.Zero;
+                    }
+
+                    var paintSw = Stopwatch.StartNew();
+                    var iterSw = new Stopwatch();
+                    long toolbarMountedAtMs = 0;
+                    long composerMountedAtMs = 0;
+                    while (paintSw.ElapsedMilliseconds < 5200 && !_disposed)
+                    {
+                        if (myShieldGen != Volatile.Read(ref _desktopShieldGen) || _sidebarOpen || _isBusy) return;
+                        if (!Native.IsWindow(targetHwnd)) break;
+
+                        if (NeedsDesktopPlacementCorrectionStatic(targetHwnd, desktopRect, wantMaximized))
+                        {
+                            didRescueBadBounds = true;
+                            ApplyTargetDesktopPlacementStatic(targetHwnd, desktopRect, wantMaximized, syncNormalBoundsFirst: false);
+                            SafeBeginInvoke(EnsureCurtainTopMost);
+                            toolbarMountedAtMs = 0;
+                            composerMountedAtMs = 0;
+                            Thread.Sleep(20);
+                            continue;
+                        }
+
+                        long pElapsed = paintSw.ElapsedMilliseconds;
+                        if (pElapsed >= 12)
+                        {
+                            iterSw.Restart();
+                            bool painted = Native.ProbeDesktopColdWindowPainted(targetHwnd, ref toolbarMountedAtMs, ref composerMountedAtMs, pElapsed, false);
+                            iterSw.Stop();
+                            if (painted)
+                            {
+                                break;
+                            }
+                            int remainSleep = Math.Max(4, 20 - (int)iterSw.ElapsedMilliseconds);
+                            Thread.Sleep(remainSleep);
+                        }
+                        else
+                        {
+                            Thread.Sleep(6);
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    bool invoked = TryBeginInvoke(() =>
+                    {
+                        bool stillOwner = (myShieldGen == Volatile.Read(ref _desktopShieldGen)) && !_sidebarOpen && !_isBusy;
+                        try
+                        {
+                            bool hadCloak = Interlocked.Exchange(ref cloakedState, 0) != 0;
+                            bool hadLay = Interlocked.Exchange(ref addedLayeredState, 0) != 0;
+                            bool wasParkedByUs = Interlocked.Exchange(ref parkedByUsState, 0) != 0;
+                            if (_activeShieldCloakedHwnd == targetHwnd) _activeShieldCloakedHwnd = IntPtr.Zero;
+                            if (Native.IsWindow(targetHwnd))
+                            {
+                                if (hadCloak || hadLay)
+                                    Native.SafeUncloakAndRestoreWindow(targetHwnd, stripLayered: hadLay, restoreDwmTransitions: false);
+                                // Never forcibly pop open an intentionally hidden show:false window that never became visible unless WE parked/hid it!
+                                if (stillOwner && (Native.IsWindowVisible(targetHwnd) || wasParkedByUs) &&
+                                    NeedsDesktopPlacementCorrectionStatic(targetHwnd, desktopRect, wantMaximized))
+                                {
+                                    didRescueBadBounds = true;
+                                    ApplyTargetDesktopPlacementStatic(targetHwnd, desktopRect, wantMaximized, syncNormalBoundsFirst: false);
+                                }
+                                if (stillOwner)
+                                {
+                                    Native.SetWindowBorderColor(targetHwnd, null);
+
+                                    // Activate & bring targetHwnd to top of normal Z-order BEHIND opaque HWND_TOPMOST _curtain BEFORE lifting _curtain
+                                    // so reveal never blinks 1 unfocused/lower-Z frame!
+                                    if (!_disposed && Native.IsWindowVisible(targetHwnd) && !Native.IsIconic(targetHwnd))
+                                    {
+                                        Native.ForceFocus(targetHwnd);
+                                        EnsureCurtainTopMost();
+                                        Native.DwmFlush();
+                                    }
+                                    if (Native.IsWindowVisible(targetHwnd))
+                                        Native.SetDwmTransitionsDisabled(targetHwnd, false);
+                                }
+                            }
+                        }
+                        catch { }
+                        finally
+                        {
+                            HideCurtainIfGen(myCurtainGen, freeBuffer: true);
+                            Interlocked.Exchange(ref Native.PerfTelemetry.LastDesktopColdShieldTicks, _desktopShieldWatch.ElapsedTicks);
+                            if (myShieldGen == Volatile.Read(ref _desktopShieldGen))
+                            {
+                                _desktopShieldHwnd = IntPtr.Zero;
+                                _desktopShieldActive = false;
+                            }
+                            if (!Native.IsWindow(targetHwnd) || !Native.IsWindowVisible(targetHwnd) || Native.IsIconic(targetHwnd))
+                                _warmDesktopHwnds.Remove(targetHwnd);
+                            SyncPreStageArmState(scheduleBaselineCapture: _warmDesktopHwnds.Count == 0);
+                        }
+
+                        if (stillOwner && !_disposed && Native.IsWindow(targetHwnd) && Native.IsWindowVisible(targetHwnd) && !Native.IsIconic(targetHwnd))
+                        {
+                            _hwnd = targetHwnd;
+                            if (targetPid != 0) _agyPid = targetPid;
+                            if (_savedState != null)
+                            {
+                                Native.CaptureNormalPlacementIfNotSidebar(targetHwnd, _savedState);
+                                Native.SaveStateAsync(_savedState);
+                            }
+                            if (Native.GetForegroundWindow() != targetHwnd)
+                                Native.ForceFocus(targetHwnd);
+                            RefreshMouseBypassFlags(Native.GetForegroundWindow());
+                            ScheduleHealElectronWindowState(forceResetMax: didRescueBadBounds, delay1Ms: 220, delay2Ms: 620, delay3Ms: 1180);
+                        }
+                    });
+                    if (!invoked)
+                    {
+                        bool hadCloak = Interlocked.Exchange(ref cloakedState, 0) != 0;
+                        bool hadLay = Interlocked.Exchange(ref addedLayeredState, 0) != 0;
+                        bool wasParkedByUs = Interlocked.Exchange(ref parkedByUsState, 0) != 0;
+                        if (_activeShieldCloakedHwnd == targetHwnd) _activeShieldCloakedHwnd = IntPtr.Zero;
+                        if (myShieldGen == Volatile.Read(ref _desktopShieldGen))
+                        {
+                            _desktopShieldHwnd = IntPtr.Zero;
+                            _desktopShieldActive = false;
+                        }
+                        if (Native.IsWindow(targetHwnd))
+                        {
+                            if (wasParkedByUs && !Native.IsWindowVisible(targetHwnd))
+                                ApplyTargetDesktopPlacementStatic(targetHwnd, desktopRect, wantMaximized, syncNormalBoundsFirst: false);
+                            if (hadCloak || hadLay)
+                                Native.SafeUncloakAndRestoreWindow(targetHwnd, stripLayered: hadLay, restoreDwmTransitions: Native.IsWindowVisible(targetHwnd));
+                            else if (Native.IsWindowVisible(targetHwnd))
+                                Native.SetDwmTransitionsDisabled(targetHwnd, false);
+                        }
+                        Native.FreeProbeScratchBuffer();
+                    }
+                }
+            });
+        }
+
+        // Shields warm taskbar / tray / shortcut un-minimize of a window previously minimized/hidden from narrow sidebar mode,
+        // hiding both Electron's tray narrow-bounds restore and Chromium's 1074px -> 3072px swapchain reallocation frame!
+        private void StartDesktopWarmRestoreShield(IntPtr targetHwnd, uint targetPid)
+        {
+            int myShieldGen = Interlocked.Increment(ref _desktopShieldGen);
+            if (_minimizedFromSidebarHwnd == targetHwnd)
+                SetMinimizedFromSidebarHwnd(IntPtr.Zero);
+
+            _warmDesktopHwnds.Add(targetHwnd);
+            _desktopShieldActive = true;
+            _desktopShieldHwnd = targetHwnd;
+            _desktopShieldWatch.Restart();
+            _hwnd = targetHwnd;
+            if (targetPid != 0) _agyPid = targetPid;
+
+            bool hasSaved = (_savedState != null && _savedState.HasPlacement);
+            bool savedWasMax = (_savedState == null || !_savedState.HasPlacement || _savedState.WasMaximized);
+            Native.RECT savedNorm = hasSaved ? _savedState.NormalRect : new Native.RECT();
+            Native.RECT desktopRect;
+            bool wantMaximized;
+            ResolveTargetDesktopPlacement(targetHwnd, hasSaved, savedWasMax, savedNorm, out desktopRect, out wantMaximized);
+            Rectangle curtainRect = GetWorkAreaForRect(desktopRect, targetHwnd);
+            _cachedPreStageWorkRect = curtainRect;
+            _desktopColdPreStageArmed = false;
+            Interlocked.Increment(ref _preStageScheduleGen);
+            if (_prePopSafetyTimer != null) _prePopSafetyTimer.Stop();
+
+            int myCurtainGen = 0;
+            try
+            {
+                bool usedPreStaged = TryAdoptOrShowPreStagedCurtainWithGen(curtainRect, out myCurtainGen);
+                Native.SetDwmTransitionsDisabled(targetHwnd, true);
+                Native.SetWindowBorderColor(targetHwnd, null);
+
+                if (usedPreStaged)
+                {
+                    ApplyTargetDesktopPlacementStatic(targetHwnd, desktopRect, wantMaximized, syncNormalBoundsFirst: true);
+                    EnsureCurtainTopMost();
+                }
+                else
+                {
+                    bool alreadyUnminVis = Native.IsWindowVisible(targetHwnd) && !Native.IsIconic(targetHwnd);
+                    bool alreadyOffscreenParked = alreadyUnminVis && Native.IsWindowParkedOffscreen(targetHwnd);
+                    bool tempCloaked = false;
+                    bool tempAddedLayered = false;
+                    try
+                    {
+                        // Evict via SWP_HIDEWINDOW + (32000,32000) BEFORE SetWindowLong ONLY if window was actually on-screen (skip when already hot-parked at 32000,32000!)
+                        if (alreadyUnminVis && !alreadyOffscreenParked)
+                        {
+                            Native.SetWindowPos(targetHwnd, IntPtr.Zero, 32000, 32000, 0, 0, Native.SWP_HIDEWINDOW | Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+                            Native.DwmFlush();
+                            int origEx = Native.GetWindowLong(targetHwnd, Native.GWL_EXSTYLE);
+                            tempAddedLayered = (origEx & Native.WS_EX_LAYERED) == 0;
+                            if (tempAddedLayered)
+                                Native.SetWindowLong(targetHwnd, Native.GWL_EXSTYLE, origEx | Native.WS_EX_LAYERED);
+                            Native.SetLayeredWindowAttributes(targetHwnd, 0, 0, Native.LWA_ALPHA);
+                            tempCloaked = true;
+                        }
+
+                        myCurtainGen = FreezeCurtainWithGen(curtainRect);
+                        ApplyTargetDesktopPlacementStatic(targetHwnd, desktopRect, wantMaximized, syncNormalBoundsFirst: true);
+                    }
+                    finally
+                    {
+                        if (tempCloaked || tempAddedLayered)
+                            Native.SafeUncloakAndRestoreWindow(targetHwnd, stripLayered: tempAddedLayered, restoreDwmTransitions: false);
+                    }
+                    EnsureCurtainTopMost();
+                }
+            }
+            catch { }
+
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    var paintSw = Stopwatch.StartNew();
+                    var iterSw = new Stopwatch();
+                    long toolbarMountedAtMs = 0;
+                    long composerMountedAtMs = 0;
+                    while (paintSw.ElapsedMilliseconds < 680 && !_disposed)
+                    {
+                        if (myShieldGen != Volatile.Read(ref _desktopShieldGen) || _sidebarOpen || _isBusy) return;
+                        if (!Native.IsWindow(targetHwnd)) break;
+                        if (NeedsDesktopPlacementCorrectionStatic(targetHwnd, desktopRect, wantMaximized))
+                        {
+                            ApplyTargetDesktopPlacementStatic(targetHwnd, desktopRect, wantMaximized, syncNormalBoundsFirst: false);
+                            SafeBeginInvoke(EnsureCurtainTopMost);
+                            toolbarMountedAtMs = 0;
+                            composerMountedAtMs = 0;
+                            Thread.Sleep(20);
+                            continue;
+                        }
+                        long pElapsed = paintSw.ElapsedMilliseconds;
+                        if (pElapsed >= 24)
+                        {
+                            iterSw.Restart();
+                            bool painted = Native.ProbeDesktopColdWindowPainted(targetHwnd, ref toolbarMountedAtMs, ref composerMountedAtMs, pElapsed, true);
+                            iterSw.Stop();
+                            if (painted)
+                            {
+                                Native.DwmFlush();
+                                break;
+                            }
+                            Thread.Sleep(Math.Max(4, 18 - (int)iterSw.ElapsedMilliseconds));
+                        }
+                        else
+                        {
+                            Thread.Sleep(10);
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    bool invoked = TryBeginInvoke(() =>
+                    {
+                        bool stillOwner = (myShieldGen == Volatile.Read(ref _desktopShieldGen)) && !_sidebarOpen && !_isBusy;
+                        try
+                        {
+                            if (stillOwner && Native.IsWindow(targetHwnd))
+                            {
+                                if (NeedsDesktopPlacementCorrectionStatic(targetHwnd, desktopRect, wantMaximized))
+                                    ApplyTargetDesktopPlacementStatic(targetHwnd, desktopRect, wantMaximized, syncNormalBoundsFirst: false);
+                                Native.SetWindowBorderColor(targetHwnd, null);
+                                if (!_disposed && Native.IsWindowVisible(targetHwnd) && !Native.IsIconic(targetHwnd))
+                                {
+                                    Native.ForceFocus(targetHwnd);
+                                    EnsureCurtainTopMost();
+                                    Native.DwmFlush();
+                                }
+                                if (Native.IsWindowVisible(targetHwnd))
+                                    Native.SetDwmTransitionsDisabled(targetHwnd, false);
+                            }
+                        }
+                        catch { }
+                        finally
+                        {
+                            HideCurtainIfGen(myCurtainGen, freeBuffer: true);
+                            Interlocked.Exchange(ref Native.PerfTelemetry.LastDesktopColdShieldTicks, _desktopShieldWatch.ElapsedTicks);
+                            if (myShieldGen == Volatile.Read(ref _desktopShieldGen))
+                            {
+                                _desktopShieldHwnd = IntPtr.Zero;
+                                _desktopShieldActive = false;
+                            }
+                            if (!Native.IsWindow(targetHwnd) || !Native.IsWindowVisible(targetHwnd) || Native.IsIconic(targetHwnd))
+                                _warmDesktopHwnds.Remove(targetHwnd);
+                            SyncPreStageArmState(scheduleBaselineCapture: _warmDesktopHwnds.Count == 0);
+                        }
+
+                        if (stillOwner && !_disposed && Native.IsWindow(targetHwnd) && Native.IsWindowVisible(targetHwnd) && !Native.IsIconic(targetHwnd))
+                        {
+                            if (Native.GetForegroundWindow() != targetHwnd)
+                                Native.ForceFocus(targetHwnd);
+                            RefreshMouseBypassFlags(Native.GetForegroundWindow());
+                            ScheduleHealElectronWindowState(forceResetMax: true, delay1Ms: 220, delay2Ms: 600, delay3Ms: 1150);
+                        }
+                    });
+                    if (!invoked)
+                    {
+                        if (myShieldGen == Volatile.Read(ref _desktopShieldGen))
+                        {
+                            _desktopShieldHwnd = IntPtr.Zero;
+                            _desktopShieldActive = false;
+                        }
+                        if (Native.IsWindow(targetHwnd))
+                        {
+                            if (!Native.IsWindowVisible(targetHwnd))
+                                ApplyTargetDesktopPlacementStatic(targetHwnd, desktopRect, wantMaximized, syncNormalBoundsFirst: false);
+                            Native.SetDwmTransitionsDisabled(targetHwnd, false);
+                        }
+                        Native.FreeProbeScratchBuffer();
+                    }
+                }
+            });
+        }
+
+        private void PruneDeadWarmDesktopHwnds()
+        {
+            if (_warmDesktopHwnds.Count == 0) return;
+            List<IntPtr> dead = null;
+            foreach (IntPtr wh in _warmDesktopHwnds)
+            {
+                bool activeShieldTarget = _desktopShieldActive && (wh == _desktopShieldHwnd);
+                if (!Native.IsWindow(wh) || (!activeShieldTarget && (!Native.IsWindowVisible(wh) || Native.IsIconic(wh))))
+                {
+                    if (dead == null) dead = new List<IntPtr>(2);
+                    dead.Add(wh);
+                }
+            }
+            if (dead != null)
+            {
+                for (int i = 0; i < dead.Count; i++)
+                    _warmDesktopHwnds.Remove(dead[i]);
+            }
         }
 
         private void OnGlobalDesktopGuardEvent(IntPtr hWinEventHook, uint eventType, IntPtr targetHwnd, int idObject, int idChild, uint dwEventThread, uint dwmsEventTime)
         {
             if (_disposed || targetHwnd == IntPtr.Zero || idObject != Native.OBJID_WINDOW || idChild != 0) return;
 
+            if (eventType == Native.EVENT_OBJECT_DESTROY)
+            {
+                if (_prePoppedCurtainActive)
+                {
+                    _guardClsBuf.Length = 0;
+                    Native.GetClassName(targetHwnd, _guardClsBuf, _guardClsBuf.Capacity);
+                    if (_guardClsBuf.Length == 29 && _guardClsBuf.ToString().Equals("Electron_NotifyIconHostWindow", StringComparison.OrdinalIgnoreCase))
+                        RetractPrePoppedCurtainKeepSnapshot();
+                }
+
+                bool wasTrackedMain = _warmDesktopHwnds.Remove(targetHwnd) || (targetHwnd == _hwnd) || (targetHwnd == _minimizedFromSidebarHwnd);
+                if (!wasTrackedMain)
+                    return;
+
+                bool wasFromSidebar = (targetHwnd == _minimizedFromSidebarHwnd) || (_sidebarOpen && targetHwnd == _hwnd);
+                if (targetHwnd == _hwnd)
+                    _hwnd = IntPtr.Zero;
+                if (targetHwnd == _minimizedFromSidebarHwnd)
+                    SetMinimizedFromSidebarHwnd(IntPtr.Zero);
+                PruneDeadWarmDesktopHwnds();
+                if (_hwnd == IntPtr.Zero && _warmDesktopHwnds.Count == 0 && _minimizedFromSidebarHwnd == IntPtr.Zero)
+                    _agyPid = 0;
+
+                if (!_isBusy)
+                {
+                    if (_sidebarOpen && _hwnd == IntPtr.Zero)
+                        LeaveSidebarWithoutSlide(restorePlacementIfMinimized: false);
+                    else
+                    {
+                        ScheduleHealElectronWindowState(forceResetMax: wasFromSidebar, delay1Ms: 220, delay2Ms: 640, delay3Ms: 1180);
+                        SyncPreStageArmState(scheduleBaselineCapture: true);
+                    }
+                }
+                return;
+            }
+
+            if (eventType == Native.EVENT_OBJECT_HIDE)
+            {
+                bool maybeInteresting = (targetHwnd == _hwnd) ||
+                                        (targetHwnd == _minimizedFromSidebarHwnd) ||
+                                        _warmDesktopHwnds.Contains(targetHwnd) ||
+                                        (_desktopColdPreStageArmed && !_prePoppedCurtainActive);
+                if (!maybeInteresting)
+                    return;
+
+                if (_sidebarOpen && !_isBusy && targetHwnd == _hwnd && !Native.IsWindowVisible(targetHwnd))
+                {
+                    LeaveSidebarWithoutSlide(restorePlacementIfMinimized: false);
+                }
+                else if (!_sidebarOpen && !_isBusy && !_desktopShieldActive && !Native.IsWindowVisible(targetHwnd))
+                {
+                    bool wasWarm = _warmDesktopHwnds.Remove(targetHwnd);
+                    if (wasWarm || targetHwnd == _hwnd || targetHwnd == _minimizedFromSidebarHwnd)
+                    {
+                        // Pre-disable DWM open animation while hidden in tray so future SW_SHOW never spawns a 150ms fade storyboard!
+                        Native.SetDwmTransitionsDisabled(targetHwnd, true);
+                        bool resetMax = (targetHwnd == _minimizedFromSidebarHwnd);
+                        ScheduleHealElectronWindowState(forceResetMax: resetMax, delay1Ms: 220, delay2Ms: 640, delay3Ms: 1180);
+                        SyncPreStageArmState(scheduleBaselineCapture: true);
+                    }
+                    else if (_desktopColdPreStageArmed && !_prePoppedCurtainActive)
+                    {
+                        // When user clicks "Open Antigravity" on the system-tray #32768 context menu, Win32 hides #32768
+                        // BEFORE TrackPopupMenu returns the command to Electron JS -> pre-pop _curtain before BaseWindow(show:true)!
+                        _guardClsBuf.Length = 0;
+                        Native.GetClassName(targetHwnd, _guardClsBuf, _guardClsBuf.Capacity);
+                        if (_guardClsBuf.Length == 6 && _guardClsBuf.ToString().Equals("#32768", StringComparison.Ordinal))
+                        {
+                            IntPtr curFg = Native.GetForegroundWindow();
+                            if (curFg != IntPtr.Zero)
+                            {
+                                _guardClsBuf.Length = 0;
+                                Native.GetClassName(curFg, _guardClsBuf, _guardClsBuf.Capacity);
+                                if (_guardClsBuf.Length == 29 && _guardClsBuf.ToString().Equals("Electron_NotifyIconHostWindow", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    uint trayPid;
+                                    Native.GetWindowThreadProcessId(curFg, out trayPid);
+                                    if (trayPid != 0 && ((trayPid == _agyPid && _agyPid != 0) || Native.IsAntigravityProcessFast(trayPid)))
+                                        TryPrePopCurtain(240);
+                                }
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+
             if (eventType == Native.EVENT_SYSTEM_FOREGROUND)
             {
+                long fgEvTicks = Stopwatch.GetTimestamp();
                 // Update precomputed 0-cost flags on foreground changes so WH_MOUSE_LL never runs cross-process IPC!
                 RefreshMouseBypassFlags(targetHwnd);
 
-                // While sidebar is open & pinned, track the user's latest external working window so closing restores to it (not a stale window!)
-                if (_sidebarOpen && !IsFocusInsideSidebarFamily(targetHwnd) && Native.IsWindowVisible(targetHwnd) && !Native.IsIconic(targetHwnd))
+                // While armed for cold desktop open, handle tray left-click anticipatory pre-pop AND Alt+Tab snapshot freshness!
+                if (_desktopColdPreStageArmed && !_sidebarOpen && !_isBusy && !_desktopShieldActive &&
+                    targetHwnd != _hwnd && targetHwnd != _minimizedFromSidebarHwnd)
                 {
-                    var extCls = new StringBuilder(64);
-                    Native.GetClassName(targetHwnd, extCls, extCls.Capacity);
-                    string ec = extCls.ToString();
-                    if (!ec.Equals("Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) &&
-                        !ec.Equals("NotifyIconOverflowWindow", StringComparison.OrdinalIgnoreCase) &&
-                        !ec.Equals("Electron_NotifyIconHostWindow", StringComparison.OrdinalIgnoreCase) &&
-                        ec.IndexOf("XamlIsland", StringComparison.OrdinalIgnoreCase) < 0)
+                    _guardClsBuf.Length = 0;
+                    Native.GetClassName(targetHwnd, _guardClsBuf, _guardClsBuf.Capacity);
+                    string fgCls = _guardClsBuf.ToString();
+                    if (fgCls.Length == 29 && fgCls.Equals("Electron_NotifyIconHostWindow", StringComparison.OrdinalIgnoreCase))
                     {
-                        if (_savedState != null) _savedState.PrevFg = targetHwnd.ToInt64();
+                        if ((Native.GetAsyncKeyState(0x02) & 0x8000) == 0 && !HasVisiblePopupOrFlyoutWindow())
+                        {
+                            uint trayPid;
+                            Native.GetWindowThreadProcessId(targetHwnd, out trayPid);
+                            if (trayPid != 0 && ((trayPid == _agyPid && _agyPid != 0) || Native.IsAntigravityProcessFast(trayPid)))
+                                TryPrePopCurtain(240);
+                        }
+                    }
+                    else if (!IsTaskbarWindowClass(fgCls) && !IsShellFlyoutOrMenuClass(fgCls))
+                    {
+                        uint fgSwitchPid;
+                        Native.GetWindowThreadProcessId(targetHwnd, out fgSwitchPid);
+                        bool isAgyFg = (fgSwitchPid != 0) && ((fgSwitchPid == _agyPid && _agyPid != 0) || Native.IsAntigravityProcessFast(fgSwitchPid));
+                        if (!isAgyFg && !_prePoppedCurtainActive)
+                        {
+                            if (unchecked(Environment.TickCount - _lastPreStagePostTick) >= 250 &&
+                                _curtain != null && !_curtain.IsDisposed)
+                            {
+                                _curtain.InvalidatePreStaged();
+                            }
+                            ScheduleBackgroundPreStage(140);
+                        }
+                    }
+                }
+
+                // Pure Event-Driven Focus-Lost Auto-Collapse (<0.35ms reaction vs 160-240ms polling!) + Pinned PrevFg Tracking:
+                if (_sidebarOpen)
+                {
+                    bool insideFamily = IsFocusInsideSidebarFamily(targetHwnd);
+                    if (insideFamily)
+                    {
+                        _hasAcquiredFocusSinceOpen = true;
+                        StopFocusLostVerifyTimer();
+                    }
+                    else
+                    {
+                        if (Native.IsWindowVisible(targetHwnd) && !Native.IsIconic(targetHwnd))
+                        {
+                            _guardClsBuf.Length = 0;
+                            Native.GetClassName(targetHwnd, _guardClsBuf, _guardClsBuf.Capacity);
+                            string ec = _guardClsBuf.ToString();
+                            if (!ec.Equals("Shell_TrayWnd", StringComparison.OrdinalIgnoreCase) &&
+                                !ec.Equals("NotifyIconOverflowWindow", StringComparison.OrdinalIgnoreCase) &&
+                                !ec.Equals("Electron_NotifyIconHostWindow", StringComparison.OrdinalIgnoreCase) &&
+                                ec.IndexOf("XamlIsland", StringComparison.OrdinalIgnoreCase) < 0)
+                            {
+                                if (_savedState != null) _savedState.PrevFg = targetHwnd.ToInt64();
+                            }
+                        }
+
+                        if (Native.HideOnFocusLost && !_isPinned && !_isModalUiOpen && !_isSwitchingProject && !_isBusy &&
+                            (_hasAcquiredFocusSinceOpen || _openWatch.ElapsedMilliseconds > 220))
+                        {
+                            uint extPid;
+                            Native.GetWindowThreadProcessId(targetHwnd, out extPid);
+                            if (targetHwnd != IntPtr.Zero && extPid != 0 && extPid != _agyPid && extPid != _selfPid &&
+                                Native.IsWindowVisible(targetHwnd))
+                            {
+                                StopFocusLostVerifyTimer();
+                                Interlocked.Exchange(ref Native.PerfTelemetry.LastFocusLostReactionTicks, Stopwatch.GetTimestamp() - fgEvTicks);
+                                CloseSidebar(restorePrevFocus: false);
+                                return;
+                            }
+                            ArmFocusLostVerifyTimer(35);
+                        }
                     }
                 }
             }
 
             if (_sidebarOpen || _isBusy) return;
 
-            // Ultra-fast class filter (99% of system events exit here in microseconds!)
-            var cls = new StringBuilder(64);
-            Native.GetClassName(targetHwnd, cls, cls.Capacity);
-            if (!cls.ToString().Equals("Chrome_WidgetWin_1", StringComparison.OrdinalIgnoreCase)) return;
+            if (_desktopShieldActive)
+            {
+                if (!_desktopShieldWatch.IsRunning || _desktopShieldWatch.ElapsedMilliseconds < 12000)
+                {
+                    if (targetHwnd == _desktopShieldHwnd)
+                        EnsureCurtainTopMost();
+                    return;
+                }
+                _desktopShieldActive = false;
+            }
 
-            if (!Native.IsValidAntigravityWindow(targetHwnd)) return;
+            // Ultra-fast <0.2us zero-allocation style & class filter (99.9% of OS events exit on line 1!)
+            if (!Native.IsMainAppWindowStyle(targetHwnd))
+            {
+                if (_desktopColdPreStageArmed)
+                {
+                    if (_prePoppedCurtainActive && eventType == Native.EVENT_OBJECT_SHOW)
+                    {
+                        _guardClsBuf.Length = 0;
+                        Native.GetClassName(targetHwnd, _guardClsBuf, _guardClsBuf.Capacity);
+                        if (_guardClsBuf.Length == 6 && _guardClsBuf.ToString().Equals("#32768", StringComparison.Ordinal))
+                            RetractPrePoppedCurtainKeepSnapshot();
+                    }
+                    else if (eventType == Native.EVENT_OBJECT_CREATE)
+                    {
+                        // Whenever Antigravity launches from Taskbar / Desktop / Start Menu / Search (both full cold boot AND warm-tray
+                        // second-instance launcher stub!), the new Antigravity.exe creates Base_PowerMessageWindow / Chrome_WidgetWin_0 /
+                        // Electron_NotifyIconHostWindow ~50-600ms BEFORE BaseWindow(show:true) -> pre-pop _curtain ahead of CreateWindowExW!
+                        _guardClsBuf.Length = 0;
+                        Native.GetClassName(targetHwnd, _guardClsBuf, _guardClsBuf.Capacity);
+                        int cLen = _guardClsBuf.Length;
+                        bool isEarlyAgyHelper = false;
+                        if (cLen == 18 || cLen == 23 || cLen == 29)
+                        {
+                            string helperCls = _guardClsBuf.ToString();
+                            isEarlyAgyHelper =
+                                (cLen == 18 && helperCls.Equals("Chrome_WidgetWin_0", StringComparison.OrdinalIgnoreCase)) ||
+                                (cLen == 23 && helperCls.Equals("Base_PowerMessageWindow", StringComparison.OrdinalIgnoreCase)) ||
+                                (cLen == 29 && helperCls.Equals("Electron_NotifyIconHostWindow", StringComparison.OrdinalIgnoreCase));
+                        }
+                        if (isEarlyAgyHelper)
+                        {
+                            uint earlyPid;
+                            Native.GetWindowThreadProcessId(targetHwnd, out earlyPid);
+                            if (earlyPid != 0 && Native.IsAntigravityProcessFast(earlyPid) && (_agyPid == 0 || earlyPid != _agyPid))
+                            {
+                                IntPtr curFg = Native.GetForegroundWindow();
+                                if (!IsShellFlyoutOrMenuWindow(curFg) && !HasVisiblePopupOrFlyoutWindow())
+                                {
+                                    if (!TryPrePopCurtain(1400))
+                                        ScheduleBackgroundPreStage(0);
+                                }
+                                else
+                                {
+                                    // Start Menu / Search flyout is dismissing right after user clicked Antigravity -> pop as soon as it closes!
+                                    ThreadPool.QueueUserWorkItem(_ =>
+                                    {
+                                        int[] waits = new int[] { 45, 70 };
+                                        for (int wi = 0; wi < waits.Length; wi++)
+                                        {
+                                            Thread.Sleep(waits[wi]);
+                                            if (_disposed || !_desktopColdPreStageArmed || _sidebarOpen || _isBusy || _desktopShieldActive)
+                                                return;
+                                            SafeBeginInvoke(() =>
+                                            {
+                                                if (_disposed || !_desktopColdPreStageArmed || _sidebarOpen || _isBusy || _desktopShieldActive)
+                                                    return;
+                                                if (!IsShellFlyoutOrMenuWindow(Native.GetForegroundWindow()) && !HasVisiblePopupOrFlyoutWindow())
+                                                {
+                                                    if (!TryPrePopCurtain(1350))
+                                                        ScheduleBackgroundPreStage(0);
+                                                }
+                                            });
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                return;
+            }
 
-            _wasMinimizedFromSidebar = false;
-            IntPtr prevKnown = _hwnd;
-            _hwnd = targetHwnd;
+            _guardClsBuf.Length = 0;
+            Native.GetClassName(targetHwnd, _guardClsBuf, _guardClsBuf.Capacity);
+            if (_guardClsBuf.Length != 18 || !_guardClsBuf.ToString().Equals("Chrome_WidgetWin_1", StringComparison.OrdinalIgnoreCase))
+                return;
+
             uint gPid;
             Native.GetWindowThreadProcessId(targetHwnd, out gPid);
+            if (gPid == 0) return;
+            // Always verify via <36us QueryFullProcessImageName on EVENT_OBJECT_CREATE or unknown PID so OS PID recycling can NEVER cause false positives or false negatives!
+            if (eventType == Native.EVENT_OBJECT_CREATE || gPid != _agyPid || _hwnd == IntPtr.Zero || !Native.IsWindow(_hwnd))
+            {
+                if (!Native.IsAntigravityProcessFast(gPid))
+                    return;
+            }
+
+            PruneDeadWarmDesktopHwnds();
+            if (eventType == Native.EVENT_OBJECT_CREATE)
+            {
+                // Guard against Win32 16-bit HWND index recycling
+                _warmDesktopHwnds.Remove(targetHwnd);
+                if (targetHwnd == _minimizedFromSidebarHwnd)
+                    SetMinimizedFromSidebarHwnd(IntPtr.Zero);
+            }
+
+            // Path 1: Cold-starting Desktop Antigravity window (or Tray-hidden window re-showing after EVENT_OBJECT_HIDE)
+            if ((eventType == Native.EVENT_OBJECT_CREATE || eventType == Native.EVENT_OBJECT_SHOW) &&
+                !_warmDesktopHwnds.Contains(targetHwnd) &&
+                targetHwnd != _minimizedFromSidebarHwnd)
+            {
+                // FIRST-LINE <0.35ms CURTAIN POP: adopt pre-popped curtain OR pop pre-staged ULW_OPAQUE surface BEFORE EnumWindows / disk JSON read!
+                int fastGen = 0;
+                Rectangle fastRect = Rectangle.Empty;
+                bool fastShown = (_warmDesktopHwnds.Count == 0) && TryAdoptOrPopPreStagedCurtainFast(out fastGen, out fastRect);
+
+                if (!Native.HasOtherVisibleMainAntigravityWindow(targetHwnd))
+                {
+                    bool alreadyHydratedDesktop = false;
+                    if (eventType == Native.EVENT_OBJECT_SHOW &&
+                        Native.IsWindowVisible(targetHwnd) &&
+                        !Native.IsIconic(targetHwnd) &&
+                        !Native.IsCurrentlyDockedSidebar(targetHwnd) &&
+                        Native.GetTitle(targetHwnd).Length > 0)
+                    {
+                        long dummyTb = 1;
+                        alreadyHydratedDesktop = Native.ProbeDesktopColdWindowPainted(targetHwnd, ref dummyTb, 600);
+                        if (alreadyHydratedDesktop)
+                            Native.FreeProbeScratchBuffer();
+                    }
+
+                    if (!alreadyHydratedDesktop)
+                    {
+                        StartDesktopColdLaunchShield(targetHwnd, gPid, fastShown, fastGen, fastRect);
+                        return;
+                    }
+                }
+
+                if (fastShown)
+                    ParkCurtainIfGenKeepPreStaged(fastGen);
+            }
+
+            // Path 2: Warm taskbar / tray / shortcut un-minimize of the specific HWND previously minimized/hidden from narrow sidebar mode
+            // Requires EVENT_SYSTEM_MINIMIZEEND or (!IsIconic && IsWindowVisible) so right-clicking a minimized taskbar button NEVER pops it open!
+            if (targetHwnd == _minimizedFromSidebarHwnd &&
+                Native.IsWindowVisible(targetHwnd) &&
+                (eventType == Native.EVENT_SYSTEM_MINIMIZEEND ||
+                 ((eventType == Native.EVENT_OBJECT_SHOW || eventType == Native.EVENT_SYSTEM_FOREGROUND) && !Native.IsIconic(targetHwnd))))
+            {
+                StartDesktopWarmRestoreShield(targetHwnd, gPid);
+                return;
+            }
+
+            // Ignore pre-show EVENT_OBJECT_CREATE for secondary windows while a warm desktop window is already visible,
+            // except pre-correcting any narrow sidebar bounds while still Vis==0!
+            if (eventType == Native.EVENT_OBJECT_CREATE && !Native.IsWindowVisible(targetHwnd))
+            {
+                Native.RECT secR;
+                IntPtr secMon = Native.MonitorFromWindow(targetHwnd, Native.MONITOR_DEFAULTTONEAREST);
+                if (Native.GetWindowRect(targetHwnd, out secR) && Native.IsRectSidebarShaped(secR, secMon))
+                {
+                    Native.RECT cleanDef = Native.BuildDefaultNormalRect(secMon);
+                    Native.SetWindowPos(targetHwnd, IntPtr.Zero, cleanDef.Left, cleanDef.Top, cleanDef.Right - cleanDef.Left, cleanDef.Bottom - cleanDef.Top, Native.SWP_NOACTIVATE | Native.SWP_NOZORDER);
+                }
+                return;
+            }
+
+            if (!Native.IsWindowVisible(targetHwnd) || Native.IsIconic(targetHwnd) || Native.IsWindowParkedOffscreen(targetHwnd))
+                return;
+
+            _warmDesktopHwnds.Add(targetHwnd);
+            if (targetHwnd == _minimizedFromSidebarHwnd)
+                SetMinimizedFromSidebarHwnd(IntPtr.Zero);
+            SyncPreStageArmState(scheduleBaselineCapture: false);
+            _hwnd = targetHwnd;
             _agyPid = gPid;
-            if (targetHwnd != prevKnown)
-                UiaProjectSwitcher.WarmUpAccessibilityAsync(targetHwnd);
             RefreshMouseBypassFlags(Native.GetForegroundWindow());
 
-            // Always run immediate idempotent check, and debounce follow-up timers by 120ms (never permanently lock out same HWND!)
             RescueDesktopWindowIfNeeded(targetHwnd);
+            Native.SetDwmTransitionsDisabled(targetHwnd, false);
+
+            // Live-sync user's custom desktop placement (e.g. Restore Down / resize / Win+Right 50% snap) so SavedState is never stale!
+            if (_savedState != null && eventType == Native.EVENT_SYSTEM_FOREGROUND && !Native.IsCurrentlyDockedSidebar(targetHwnd))
+            {
+                bool prevMax = _savedState.WasMaximized;
+                Native.RECT prevNorm = _savedState.NormalRect;
+                Native.CaptureNormalPlacementIfNotSidebar(targetHwnd, _savedState);
+                if (_savedState.WasMaximized != prevMax ||
+                    _savedState.NormalRect.Left != prevNorm.Left ||
+                    _savedState.NormalRect.Top != prevNorm.Top ||
+                    _savedState.NormalRect.Right != prevNorm.Right ||
+                    _savedState.NormalRect.Bottom != prevNorm.Bottom)
+                {
+                    Native.SaveStateAsync(_savedState);
+                }
+            }
+
             if (_guardDebounceWatch.IsRunning && _guardDebounceWatch.ElapsedMilliseconds < 120 && targetHwnd == _lastGuardHandledHwnd)
                 return;
 
@@ -5698,38 +9860,160 @@ namespace AntigravitySidebar
             });
         }
 
+        private void UpdateMouseThunkArmFlag()
+        {
+            IntPtr dataPtr = _mouseThunkData;
+            if (dataPtr == IntPtr.Zero) return;
+            byte armed = (!_sidebarOpen && _desktopColdPreStageArmed && !_bypassMouseForGame && !_isCapturingHotkey) ? (byte)1 : (byte)0;
+            Marshal.WriteByte(dataPtr, 0, armed);
+        }
+
+        // Builds an immutable PAGE_EXECUTE_READ 89-byte x64 native fast-bypass thunk for WH_MOUSE_LL:
+        // Filters out 1000Hz WM_MOUSEMOVE (0x0200) and disarmed clicks in ~20ns straight to CallNextHookEx WITHOUT entering the CLR or GC!
+        private IntPtr EnsureMouseNativeThunk(Native.LowLevelMouseProc managedProc)
+        {
+            if (IntPtr.Size != 8) return IntPtr.Zero;
+            if (_mouseThunkCode != IntPtr.Zero && _mouseThunkData != IntPtr.Zero)
+            {
+                UpdateMouseThunkArmFlag();
+                return _mouseThunkCode;
+            }
+
+            try
+            {
+                IntPtr hUser32 = Native.GetModuleHandle("user32.dll");
+                IntPtr pCallNext = (hUser32 != IntPtr.Zero) ? Native.GetProcAddress(hUser32, "CallNextHookEx") : IntPtr.Zero;
+                if (pCallNext == IntPtr.Zero) return IntPtr.Zero;
+
+                IntPtr pManaged = Marshal.GetFunctionPointerForDelegate(managedProc);
+                if (_mouseThunkData == IntPtr.Zero)
+                {
+                    _mouseThunkData = Marshal.AllocHGlobal(16);
+                    Marshal.WriteByte(_mouseThunkData, 0, 0);
+                    Marshal.WriteIntPtr(_mouseThunkData, 8, IntPtr.Zero);
+                }
+                UpdateMouseThunkArmFlag();
+
+                IntPtr mem = Native.VirtualAlloc(IntPtr.Zero, (UIntPtr)4096, 0x3000 /*MEM_COMMIT|MEM_RESERVE*/, 0x04 /*PAGE_READWRITE*/);
+                if (mem == IntPtr.Zero) return IntPtr.Zero;
+
+                var code = new List<byte>(128);
+                // Entry: ECX=nCode, RDX=wParam, R8=lParam
+                // test ecx, ecx; jl .next
+                code.AddRange(new byte[] { 0x85, 0xC9, 0x7C }); int jNext1 = code.Count; code.Add(0);
+                // cmp edx, 0x020B (WM_XBUTTONDOWN); je .managed
+                code.AddRange(new byte[] { 0x81, 0xFA, 0x0B, 0x02, 0x00, 0x00, 0x74 }); int jMan1 = code.Count; code.Add(0);
+                // cmp edx, 0x020C (WM_XBUTTONUP); je .managed
+                code.AddRange(new byte[] { 0x81, 0xFA, 0x0C, 0x02, 0x00, 0x00, 0x74 }); int jMan2 = code.Count; code.Add(0);
+                // cmp edx, 0x0201 (WM_LBUTTONDOWN); jne .next
+                code.AddRange(new byte[] { 0x81, 0xFA, 0x01, 0x02, 0x00, 0x00, 0x75 }); int jNext2 = code.Count; code.Add(0);
+                // mov rax, _mouseThunkData; cmp byte ptr [rax], 0; je .next
+                code.AddRange(new byte[] { 0x48, 0xB8 }); code.AddRange(BitConverter.GetBytes(_mouseThunkData.ToInt64()));
+                code.AddRange(new byte[] { 0x80, 0x38, 0x00, 0x74 }); int jNext3 = code.Count; code.Add(0);
+
+                int offManaged = code.Count;
+                code.AddRange(new byte[] { 0x48, 0xB8 }); code.AddRange(BitConverter.GetBytes(pManaged.ToInt64()));
+                code.AddRange(new byte[] { 0xFF, 0xE0 }); // jmp rax
+
+                int offNext = code.Count;
+                code.AddRange(new byte[] { 0x48, 0xB8 }); code.AddRange(BitConverter.GetBytes(_mouseThunkData.ToInt64()));
+                code.AddRange(new byte[] { 0x4D, 0x89, 0xC1 }); // mov r9, r8
+                code.AddRange(new byte[] { 0x49, 0x89, 0xD0 }); // mov r8, rdx
+                code.AddRange(new byte[] { 0x89, 0xCA });       // mov edx, ecx
+                code.AddRange(new byte[] { 0x48, 0x8B, 0x48, 0x08 }); // mov rcx, [rax+8]
+                code.AddRange(new byte[] { 0x48, 0xB8 }); code.AddRange(BitConverter.GetBytes(pCallNext.ToInt64()));
+                code.AddRange(new byte[] { 0xFF, 0xE0 });       // jmp rax
+
+                code[jNext1] = (byte)(offNext - (jNext1 + 1));
+                code[jNext2] = (byte)(offNext - (jNext2 + 1));
+                code[jNext3] = (byte)(offNext - (jNext3 + 1));
+                code[jMan1] = (byte)(offManaged - (jMan1 + 1));
+                code[jMan2] = (byte)(offManaged - (jMan2 + 1));
+
+                Marshal.Copy(code.ToArray(), 0, mem, code.Count);
+                uint oldProt;
+                if (!Native.VirtualProtect(mem, (UIntPtr)4096, 0x20 /*PAGE_EXECUTE_READ*/, out oldProt))
+                {
+                    Native.VirtualFree(mem, UIntPtr.Zero, 0x8000 /*MEM_RELEASE*/);
+                    return IntPtr.Zero;
+                }
+                _mouseThunkCode = mem;
+                return _mouseThunkCode;
+            }
+            catch
+            {
+                return IntPtr.Zero;
+            }
+        }
+
+        private void FreeMouseNativeThunk()
+        {
+            if (_mouseThunkCode != IntPtr.Zero)
+            {
+                try { Native.VirtualFree(_mouseThunkCode, UIntPtr.Zero, 0x8000 /*MEM_RELEASE*/); } catch { }
+                _mouseThunkCode = IntPtr.Zero;
+            }
+            if (_mouseThunkData != IntPtr.Zero)
+            {
+                try { Marshal.FreeHGlobal(_mouseThunkData); } catch { }
+                _mouseThunkData = IntPtr.Zero;
+            }
+        }
+
         // Dedicated zero-blocking thread for WH_MOUSE_LL so sidebar animations or Antigravity cold-launch NEVER stall mouse or trigger LowLevelHooksTimeout!
         private void SyncMouseHook()
         {
+            UpdateMouseThunkArmFlag();
             int desired = Native.MouseSideButton;
-            if (desired == _hookedMouseButton && (desired == 0 || (_mouseHookThread != null && _mouseHookThread.IsAlive)))
+            bool needHook = (desired == 1 || desired == 2) || _desktopColdPreStageArmed;
+            if (desired == _hookedMouseButton && needHook == _mouseHookPreStageInstalled &&
+                (!needHook || (_mouseHookThread != null && _mouseHookThread.IsAlive)))
+            {
                 return;
+            }
 
             UninstallMouseHook();
-            if (desired == 1 || desired == 2)
+            if (needHook)
             {
                 _hookedMouseButton = desired;
+                _mouseHookPreStageInstalled = true;
+                if (_mouseHookDelegate == null)
+                    _mouseHookDelegate = MouseHookCallback;
+                Native.LowLevelMouseProc pinnedProc = _mouseHookDelegate;
+                IntPtr nativeThunk = EnsureMouseNativeThunk(pinnedProc);
+
                 var ready = new ManualResetEventSlim(false);
                 _mouseHookThread = new Thread(() =>
                 {
-                    _mouseHookThreadId = Native.GetCurrentThreadId();
-                    _mouseHookDelegate = MouseHookCallback;
+                    uint localTid = Native.GetCurrentThreadId();
+                    _mouseHookThreadId = localTid;
                     IntPtr hMod = Native.GetModuleHandle(null);
-                    _mouseHook = Native.SetWindowsHookEx(Native.WH_MOUSE_LL, _mouseHookDelegate, hMod, 0);
-                    if (_mouseHook == IntPtr.Zero)
+                    IntPtr localHook = (nativeThunk != IntPtr.Zero)
+                        ? Native.SetWindowsHookExPtr(Native.WH_MOUSE_LL, nativeThunk, hMod, 0)
+                        : Native.SetWindowsHookEx(Native.WH_MOUSE_LL, pinnedProc, hMod, 0);
+                    _mouseHook = localHook;
+                    if (_mouseThunkData != IntPtr.Zero)
+                        Marshal.WriteIntPtr(_mouseThunkData, 8, localHook);
+                    if (localHook == IntPtr.Zero)
                     {
                         _hookedMouseButton = 0;
+                        _mouseHookPreStageInstalled = false;
                         ready.Set();
                         return;
                     }
                     ready.Set();
                     Application.Run();
-                    if (_mouseHook != IntPtr.Zero)
+                    if (localHook != IntPtr.Zero)
                     {
-                        Native.UnhookWindowsHookEx(_mouseHook);
-                        _mouseHook = IntPtr.Zero;
+                        Native.UnhookWindowsHookEx(localHook);
+                        if (_mouseHook == localHook)
+                            _mouseHook = IntPtr.Zero;
                     }
-                    _mouseHookThreadId = 0;
+                    if (_mouseThunkData != IntPtr.Zero)
+                        Marshal.WriteIntPtr(_mouseThunkData, 8, IntPtr.Zero);
+                    if (_mouseHookThreadId == localTid)
+                        _mouseHookThreadId = 0;
+                    GC.KeepAlive(pinnedProc);
                 });
                 _mouseHookThread.IsBackground = true;
                 _mouseHookThread.Start();
@@ -5741,6 +10025,7 @@ namespace AntigravitySidebar
         private void UninstallMouseHook()
         {
             _hookedMouseButton = 0;
+            _mouseHookPreStageInstalled = false;
             uint tid = _mouseHookThreadId;
             if (tid != 0)
             {
@@ -5783,10 +10068,6 @@ namespace AntigravitySidebar
             {
                 isAgy = true;
             }
-            else if (root == _lastNonAgyHwnd)
-            {
-                return false;
-            }
             else
             {
                 uint fgPid;
@@ -5802,28 +10083,13 @@ namespace AntigravitySidebar
                     Native.GetClassName(root, cls, cls.Capacity);
                     if (cls.ToString().StartsWith("Chrome_WidgetWin", StringComparison.OrdinalIgnoreCase))
                     {
-                        try
+                        if (Native.IsAntigravityProcessFast(fgPid))
                         {
-                            using (var p = Process.GetProcessById((int)fgPid))
-                            {
-                                if (p.ProcessName.Equals("Antigravity", StringComparison.OrdinalIgnoreCase))
-                                {
-                                    _agyPid = fgPid;
-                                    if (Native.GetWindow(root, Native.GW_OWNER) == IntPtr.Zero)
-                                        _hwnd = root;
-                                    isAgy = true;
-                                }
-                                else
-                                {
-                                    _lastNonAgyHwnd = root;
-                                }
-                            }
+                            _agyPid = fgPid;
+                            if (Native.GetWindow(root, Native.GW_OWNER) == IntPtr.Zero)
+                                _hwnd = root;
+                            isAgy = true;
                         }
-                        catch { }
-                    }
-                    else
-                    {
-                        _lastNonAgyHwnd = root;
                     }
                 }
             }
@@ -5844,15 +10110,30 @@ namespace AntigravitySidebar
             if (nCode >= 0)
             {
                 int msg = wParam.ToInt32();
+                if (msg == Native.WM_LBUTTONDOWN)
+                {
+                    // Pure volatile check (<0.3us, zero IPC): only active while Antigravity is closed/in-tray!
+                    // Pre-stages clean desktop ULW_OPAQUE bitmap on mouse-down (~80-250ms BEFORE mouse-up launches BaseWindow)!
+                    if (_desktopColdPreStageArmed && !_bypassMouseForGame && !_isCapturingHotkey && _marshalHwnd != IntPtr.Zero)
+                    {
+                        int nowTick = Environment.TickCount;
+                        if (unchecked(nowTick - _lastPreStagePostTick) >= 90)
+                        {
+                            _lastPreStagePostTick = nowTick;
+                            Native.PostMessage(_marshalHwnd, Native.WM_APP_PRESTAGE, IntPtr.Zero, IntPtr.Zero);
+                        }
+                    }
+                    return Native.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
+                }
                 if (msg == Native.WM_XBUTTONDOWN || msg == Native.WM_XBUTTONUP)
                 {
                     int xbtn = (Marshal.ReadInt32(lParam, 8) >> 16) & 0xFFFF;
-                    if (xbtn == _hookedMouseButton)
+                    if (_hookedMouseButton != 0 && xbtn == _hookedMouseButton)
                     {
                         if (msg == Native.WM_XBUTTONDOWN)
                         {
                             // Pure volatile boolean / shared-heap style read (<1us): never blocks WH_MOUSE_LL!
-                            if (_isCapturingHotkey)
+                            if (_isCapturingHotkey || _desktopShieldActive)
                             {
                                 _passThroughXButton = true;
                                 return Native.CallNextHookEx(_mouseHook, nCode, wParam, lParam);
@@ -5984,7 +10265,9 @@ namespace AntigravitySidebar
 
         private void WaitSignalLoop()
         {
-            var handles = new WaitHandle[] { _toggleEvent, _exitEvent };
+            var handles = (_perfEvent != null)
+                ? new WaitHandle[] { _toggleEvent, _exitEvent, _perfEvent }
+                : new WaitHandle[] { _toggleEvent, _exitEvent };
             while (!_disposed)
             {
                 int idx = WaitHandle.WaitAny(handles);
@@ -5997,17 +10280,30 @@ namespace AntigravitySidebar
                 {
                     SafeBeginInvoke(HandleToggle);
                 }
+                else if (idx == 2)
+                {
+                    Native.PerfTelemetry.DumpToTempFile();
+                }
             }
         }
 
-        private void SafeBeginInvoke(Action act)
+        private bool TryBeginInvoke(Action act)
         {
             try
             {
                 if (!_disposed && _marshalCtrl != null && !_marshalCtrl.IsDisposed && _marshalCtrl.IsHandleCreated)
+                {
                     _marshalCtrl.BeginInvoke(act);
+                    return true;
+                }
             }
             catch { }
+            return false;
+        }
+
+        private void SafeBeginInvoke(Action act)
+        {
+            TryBeginInvoke(act);
         }
 
         private bool ReloadFilesIfChanged(bool force)
@@ -6115,13 +10411,20 @@ namespace AntigravitySidebar
         private void HandleToggle()
         {
             if (_disposed || _isCapturingHotkey) return;
+            long toggleStartTicks = Stopwatch.GetTimestamp();
 
-            // Watchdog self-heal: ensure _isBusy can never permanently wedge if an OS call ever stalled
+            // Watchdog self-heal: ensure _isBusy / _desktopShieldActive can never permanently wedge if an OS call ever stalled
             if (_isBusy)
             {
-                if (!_busyWatch.IsRunning || _busyWatch.ElapsedMilliseconds < 12000)
+                if (!_busyWatch.IsRunning || _busyWatch.ElapsedMilliseconds < 15000)
                     return;
                 _isBusy = false;
+            }
+            if (_desktopShieldActive)
+            {
+                if (!_desktopShieldWatch.IsRunning || _desktopShieldWatch.ElapsedMilliseconds < 12000)
+                    return;
+                _desktopShieldActive = false;
             }
 
             // If user presses close/toggle while a project switch is in flight, honour their press right as the switch finishes!
@@ -6135,10 +10438,12 @@ namespace AntigravitySidebar
                 return;
             }
 
-            if (_lastToggleWatch.IsRunning && _lastToggleWatch.ElapsedMilliseconds < 55) return;
+            if (_lastToggleWatch.IsRunning && _lastToggleWatch.ElapsedMilliseconds < 45) return;
             _lastToggleWatch.Restart();
 
-            bool projChanged = ReloadFilesIfChanged(force: false);
+            // O(1) ~2ns fast-path: skip synchronous disk I/O & protobuf parsing whenever background FileSystemWatchers are clean!
+            bool projChanged = (!_projectsWatchersComplete || _projectsDirty) && ReloadFilesIfChanged(force: false);
+            if (_projectsDirty) _projectsDirty = false;
             SyncRegisteredHotkey();
             SyncMouseHook();
 
@@ -6151,6 +10456,12 @@ namespace AntigravitySidebar
                     // Cold launch: freeze monitor behind a click-through TOPMOST curtain BEFORE spawning Antigravity.exe
                     // so Electron's synchronous CreateWindowEx + ShowWindow(MAXIMIZED) white frame is 100% hidden!
                     _isBusy = true;
+                    _desktopColdPreStageArmed = false;
+                    _prePoppedCurtainActive = false;
+                    _prePoppedCurtainGen = 0;
+                    Interlocked.Increment(ref _preStageScheduleGen);
+                    if (_prePopSafetyTimer != null) _prePopSafetyTimer.Stop();
+                    SyncMouseHook();
                     _busyWatch.Restart();
                     _coldCaughtHwnd = IntPtr.Zero;
                     IntPtr launchPrevFg = Native.GetForegroundWindow();
@@ -6174,12 +10485,7 @@ namespace AntigravitySidebar
                         cMi.rcMonitor.Top,
                         cMi.rcMonitor.Right - cMi.rcMonitor.Left,
                         cMi.rcMonitor.Bottom - cMi.rcMonitor.Top);
-                    try
-                    {
-                        if (_curtain == null || _curtain.IsDisposed) _curtain = new SwitchCurtainForm();
-                        _curtain.FreezeRegion(monRect);
-                    }
-                    catch { }
+                    int myColdCurtainGen = FreezeCurtainWithGen(monRect);
 
                     var knownPids = new HashSet<uint>();
                     foreach (var p in Process.GetProcessesByName("Antigravity"))
@@ -6188,6 +10494,7 @@ namespace AntigravitySidebar
                     }
 
                     bool coldLight = Native.IsWindowsLightTheme();
+                    object coldCloakSync = new object();
                     bool hookCloaked = false, hookAddedLayered = false;
                     int uncloakedOffscreenForPaint = 0;
                     _coldCatchDelegate = (hHook, evType, evHwnd, idObj, idChild, dwThread, dwTime) =>
@@ -6195,15 +10502,21 @@ namespace AntigravitySidebar
                         if (idObj != Native.OBJID_WINDOW || idChild != 0 || evHwnd == IntPtr.Zero) return;
                         if (_coldCaughtHwnd != IntPtr.Zero && evHwnd == _coldCaughtHwnd)
                         {
-                            if (Volatile.Read(ref uncloakedOffscreenForPaint) == 0)
+                            bool shouldCloak = false;
+                            lock (coldCloakSync)
                             {
-                                Native.TryInstantCloakAndParkOffscreen(evHwnd, cOffX, cOffY, cOffW, cOffH, ref hookCloaked, ref hookAddedLayered);
-                                if (_curtain != null && !_curtain.IsDisposed && _curtain.Visible)
-                                    Native.SetWindowPos(_curtain.Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+                                if (uncloakedOffscreenForPaint == 0)
+                                {
+                                    shouldCloak = true;
+                                    Native.TryInstantCloakAndParkOffscreen(evHwnd, cOffX, cOffY, cOffW, cOffH, ref hookCloaked, ref hookAddedLayered);
+                                }
+                            }
+                            if (shouldCloak)
+                            {
+                                EnsureCurtainTopMost();
                             }
                             else
                             {
-                                // Keep parked at right edge (Vis.Left ~ monitorRight - 2) strictly below the TOPMOST desktop curtain while Chromium paints!
                                 Native.RECT er;
                                 int ppBLeft, ppBTop, ppBRight, ppBBot;
                                 Native.GetInvisibleBorders(evHwnd, out ppBLeft, out ppBTop, out ppBRight, out ppBBot);
@@ -6211,8 +10524,7 @@ namespace AntigravitySidebar
                                 int ppX = (cOffX - 60) - ppBLeft - 2;
                                 if (Native.IsZoomed(evHwnd) || (Native.GetWindowRect(evHwnd, out er) && er.Left < ppX - 30))
                                     Native.SetWindowPos(evHwnd, Native.HWND_NOTOPMOST, ppX, cOffY, cOffW, cOffH, Native.SWP_NOACTIVATE);
-                                if (_curtain != null && !_curtain.IsDisposed && _curtain.Visible)
-                                    Native.SetWindowPos(_curtain.Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+                                EnsureCurtainTopMost();
                             }
                             return;
                         }
@@ -6226,26 +10538,22 @@ namespace AntigravitySidebar
                         lock (knownPids) { known = knownPids.Contains(pid); }
                         if (!known)
                         {
-                            try
-                            {
-                                using (var proc = Process.GetProcessById((int)pid))
-                                {
-                                    if (!proc.ProcessName.Equals("Antigravity", StringComparison.OrdinalIgnoreCase)) return;
-                                    lock (knownPids) { knownPids.Add(pid); }
-                                }
-                            }
-                            catch { return; }
+                            if (!Native.IsAntigravityProcessFast(pid)) return;
+                            lock (knownPids) { knownPids.Add(pid); }
                         }
                         _coldCaughtHwnd = evHwnd;
-                        Native.TryInstantCloakAndParkOffscreen(evHwnd, cOffX, cOffY, cOffW, cOffH, ref hookCloaked, ref hookAddedLayered);
-                        if (_curtain != null && !_curtain.IsDisposed && _curtain.Visible)
-                            Native.SetWindowPos(_curtain.Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+                        lock (coldCloakSync)
+                        {
+                            if (uncloakedOffscreenForPaint == 0)
+                                Native.TryInstantCloakAndParkOffscreen(evHwnd, cOffX, cOffY, cOffW, cOffH, ref hookCloaked, ref hookAddedLayered);
+                        }
+                        EnsureCurtainTopMost();
                     };
 
                     _hookColdCatch = Native.SetWinEventHook(
                         Native.EVENT_OBJECT_CREATE,
                         Native.EVENT_OBJECT_LOCATIONCHANGE,
-                        IntPtr.Zero, _coldCatchDelegate, 0, 0, Native.WINEVENT_OUTOFCONTEXT);
+                        IntPtr.Zero, _coldCatchDelegate, 0, 0, Native.WINEVENT_OUTOFCONTEXT | Native.WINEVENT_SKIPOWNPROCESS);
 
                     ThreadPool.QueueUserWorkItem(_ =>
                     {
@@ -6260,66 +10568,75 @@ namespace AntigravitySidebar
                                 () => _coldCaughtHwnd,
                                 () =>
                                 {
-                                    SafeBeginInvoke(() =>
-                                    {
-                                        if (_curtain != null && !_curtain.IsDisposed)
-                                            _curtain.InstantHideAndFreeBuffer();
-                                    });
+                                    SafeBeginInvoke(() => HideCurtainIfGen(myColdCurtainGen, freeBuffer: true));
                                 },
                                 () =>
                                 {
-                                    bool hadHookLayered = hookAddedLayered;
-                                    Interlocked.Exchange(ref uncloakedOffscreenForPaint, 1);
-                                    hookCloaked = false;
-                                    hookAddedLayered = false;
-                                    return hadHookLayered;
+                                    lock (coldCloakSync)
+                                    {
+                                        bool hadHookLayered = hookAddedLayered;
+                                        uncloakedOffscreenForPaint = 1;
+                                        hookCloaked = false;
+                                        hookAddedLayered = false;
+                                        return hadHookLayered;
+                                    }
                                 },
                                 out preCloaked, out preAddedLayered);
                         }
                         catch { }
                         finally
                         {
-                            SafeBeginInvoke(() =>
+                            bool invoked = TryBeginInvoke(() =>
                             {
                                 if (_hookColdCatch != IntPtr.Zero)
                                 {
                                     Native.UnhookWinEvent(_hookColdCatch);
                                     _hookColdCatch = IntPtr.Zero;
                                 }
-                                bool finalCloaked = preCloaked || hookCloaked;
-                                bool finalAddedLayered = preAddedLayered || hookAddedLayered;
+                                _coldCaughtHwnd = IntPtr.Zero;
+                                bool finalCloaked, finalAddedLayered;
+                                lock (coldCloakSync)
+                                {
+                                    finalCloaked = preCloaked || hookCloaked;
+                                    finalAddedLayered = preAddedLayered || hookAddedLayered;
+                                }
 
                                 if (_disposed || launched == IntPtr.Zero || !Native.IsWindow(launched))
                                 {
-                                    if (_curtain != null && !_curtain.IsDisposed) _curtain.InstantHideAndFreeBuffer();
+                                    HideCurtainIfGen(myColdCurtainGen, freeBuffer: true);
                                     _lastToggleWatch.Restart();
                                     _isBusy = false;
                                     if (finalCloaked && launched != IntPtr.Zero && Native.IsWindow(launched))
-                                    {
-                                        Native.SetLayeredWindowAttributes(launched, 0, 255, Native.LWA_ALPHA);
-                                        if (finalAddedLayered)
-                                        {
-                                            int ex = Native.GetWindowLong(launched, Native.GWL_EXSTYLE);
-                                            Native.SetWindowLong(launched, Native.GWL_EXSTYLE, ex & ~Native.WS_EX_LAYERED);
-                                        }
-                                        Native.SetDwmTransitionsDisabled(launched, false);
-                                    }
+                                        Native.SafeUncloakAndRestoreWindow(launched, stripLayered: finalAddedLayered, restoreDwmTransitions: true);
+                                    SyncPreStageArmState(scheduleBaselineCapture: true);
                                     return;
                                 }
                                 _hwnd = launched;
-                                _wasMinimizedFromSidebar = false;
-                                // Keep _isBusy=true and _curtain UP straight into OpenSidebar until _hwnd is parked off-screen!
-                                OpenSidebar(projChanged, isColdLaunch: true, overridePrevFg: launchPrevFg, preCloaked: finalCloaked, preAddedLayered: finalAddedLayered);
+                                SetMinimizedFromSidebarHwnd(IntPtr.Zero);
+                                OpenSidebar(projChanged, isColdLaunch: true, overridePrevFg: launchPrevFg, preCloaked: finalCloaked, preAddedLayered: finalAddedLayered, toggleStartTicks: Stopwatch.GetTimestamp());
                             });
+                            if (!invoked)
+                            {
+                                bool finalCloaked, finalAddedLayered;
+                                lock (coldCloakSync)
+                                {
+                                    finalCloaked = preCloaked || hookCloaked;
+                                    finalAddedLayered = preAddedLayered || hookAddedLayered;
+                                }
+                                IntPtr coldTarget = (launched != IntPtr.Zero) ? launched : _coldCaughtHwnd;
+                                if (finalCloaked && coldTarget != IntPtr.Zero && Native.IsWindow(coldTarget))
+                                    Native.SafeUncloakAndRestoreWindow(coldTarget, stripLayered: finalAddedLayered, restoreDwmTransitions: true);
+                            }
                         }
                     });
                     return;
                 }
-                _wasMinimizedFromSidebar = false;
+                if (_minimizedFromSidebarHwnd != IntPtr.Zero && !Native.IsValidAntigravityWindow(_minimizedFromSidebarHwnd))
+                    SetMinimizedFromSidebarHwnd(IntPtr.Zero);
             }
 
-            bool visible = Native.IsWindowVisible(_hwnd) && !Native.IsIconic(_hwnd);
-            bool orphanedSidebar = !_sidebarOpen && visible && Native.IsCurrentlyDockedSidebar(_hwnd) && Native.IsWindowTopMost(_hwnd);
+            bool visibleOnScreen = Native.IsWindowVisible(_hwnd) && !Native.IsIconic(_hwnd) && !Native.IsWindowParkedOffscreen(_hwnd);
+            bool orphanedSidebar = !_sidebarOpen && visibleOnScreen && Native.IsCurrentlyDockedSidebar(_hwnd) && Native.IsWindowTopMost(_hwnd);
 
             if (_sidebarOpen || orphanedSidebar)
             {
@@ -6329,17 +10646,51 @@ namespace AntigravitySidebar
             {
                 if (IsDesktopAntigravityForeground())
                     return;
-                OpenSidebar(projChanged, isColdLaunch: false, overridePrevFg: IntPtr.Zero, preCloaked: false, preAddedLayered: false);
+                OpenSidebar(projChanged, isColdLaunch: false, overridePrevFg: IntPtr.Zero, preCloaked: false, preAddedLayered: false, toggleStartTicks: toggleStartTicks);
             }
         }
 
-        private void OpenSidebar(bool projChanged, bool isColdLaunch, IntPtr overridePrevFg, bool preCloaked, bool preAddedLayered)
+        private static void MoveSidebarPairStep(IntPtr hwnd, IntPtr barHwnd, int x, int targetY, int barOffX, int barWinY)
         {
+            if (hwnd == IntPtr.Zero || !Native.IsWindow(hwnd)) return;
+            bool hasBar = (barHwnd != IntPtr.Zero && Native.IsWindow(barHwnd));
+            IntPtr hdwp = Native.BeginDeferWindowPos(hasBar ? 2 : 1);
+            if (hdwp != IntPtr.Zero)
+            {
+                hdwp = Native.DeferWindowPos(hdwp, hwnd, IntPtr.Zero, x, targetY, 0, 0, Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+                if (hasBar && hdwp != IntPtr.Zero)
+                    hdwp = Native.DeferWindowPos(hdwp, barHwnd, IntPtr.Zero, x + barOffX, barWinY, 0, 0, Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+                if (hdwp != IntPtr.Zero)
+                {
+                    Native.EndDeferWindowPos(hdwp);
+                    return;
+                }
+            }
+            Native.SetWindowPos(hwnd, IntPtr.Zero, x, targetY, 0, 0, Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+            if (hasBar)
+                Native.SetWindowPos(barHwnd, IntPtr.Zero, x + barOffX, barWinY, 0, 0, Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+        }
+
+        private void OpenSidebar(bool projChanged, bool isColdLaunch, IntPtr overridePrevFg, bool preCloaked, bool preAddedLayered, long toggleStartTicks)
+        {
+            long tStart = (toggleStartTicks > 0) ? toggleStartTicks : Stopwatch.GetTimestamp();
+            int myAnimGen = Interlocked.Increment(ref _slideAnimGen);
+            _slideAnimRunning = false;
+            StopFocusLostVerifyTimer();
+
             _isBusy = true;
+            _desktopColdPreStageArmed = false;
+            _prePoppedCurtainActive = false;
+            _prePoppedCurtainGen = 0;
+            Interlocked.Increment(ref _preStageScheduleGen);
+            if (_prePopSafetyTimer != null) _prePopSafetyTimer.Stop();
+            if (!isColdLaunch && _curtain != null && !_curtain.IsDisposed && (_curtain.HasPreStagedSnapshot || _curtain.IsNativeVisible))
+                _curtain.InstantHideAndFreeBuffer();
+            SyncMouseHook();
             _busyWatch.Restart();
+            Interlocked.Exchange(ref _latchedForceResetMax, 0);
             _closeRequestedAfterSwitch = false;
             _isPinned = false;
-            _focusLostStreakMs = 0;
             _tickCount = 0;
 
             IntPtr fg = (overridePrevFg != IntPtr.Zero) ? overridePrevFg : Native.GetForegroundWindow();
@@ -6360,10 +10711,17 @@ namespace AntigravitySidebar
 
             bool light = Native.IsWindowsLightTheme();
 
+            bool wasVisible = Native.IsWindowVisible(_hwnd);
+            bool wasIconic = Native.IsIconic(_hwnd);
+            bool wasZoomed = Native.IsZoomed(_hwnd);
+            bool wasParkedOffscreen = !isColdLaunch && Native.IsWindowParkedOffscreen(_hwnd);
+            bool isHotParkedReopen = wasParkedOffscreen && wasVisible && !wasIconic && !wasZoomed;
+            bool fastReopen = (!isColdLaunch && (_minimizedFromSidebarHwnd == _hwnd) && wasIconic);
+
             _savedState.LastHwnd = _hwnd.ToInt64();
             _savedState.PrevFg = prevFg.ToInt64();
-            // Never capture placement from a cold-launched window we just parked off-screen ourselves!
-            if (!isColdLaunch)
+            // Never capture placement from a cold-launched or hot-parked offscreen window!
+            if (!isColdLaunch && !wasParkedOffscreen)
             {
                 Native.CaptureNormalPlacementIfNotSidebar(_hwnd, _savedState);
             }
@@ -6373,6 +10731,9 @@ namespace AntigravitySidebar
                 _savedState.WasMaximized = true;
                 _savedState.NormalRect = Native.BuildDefaultNormalRect(hMon);
             }
+
+            if (_minimizedFromSidebarHwnd == _hwnd)
+                SetMinimizedFromSidebarHwnd(IntPtr.Zero);
 
             int workW = _mi.rcWork.Right - _mi.rcWork.Left;
             int workH = _mi.rcWork.Bottom - _mi.rcWork.Top;
@@ -6389,30 +10750,13 @@ namespace AntigravitySidebar
             int topOffset = _margin + barNetAbove;
             int desiredVisH = workH - topOffset - _margin;
 
-            bool wasVisible = Native.IsWindowVisible(_hwnd);
-            bool wasIconic = Native.IsIconic(_hwnd);
-            bool wasZoomed = Native.IsZoomed(_hwnd);
-            bool fastReopen = (!isColdLaunch && _wasMinimizedFromSidebar && wasIconic);
-
             Native.SetDwmTransitionsDisabled(_hwnd, true);
             bool addedLayered = preAddedLayered;
             bool cloaked = preCloaked;
+            bool keepTransitionsDisabledForAsyncSlide = false;
 
             try
             {
-                // On cold launch (when LaunchAndFindAntigravity already uncloaked & painted off-screen behind the 6px bezel guard),
-                // DO NOT re-add/strip WS_EX_LAYERED! Re-toggling WS_EX_LAYERED tears down Chromium's DirectComposition surface right before slide-in!
-                if (!cloaked && !isColdLaunch)
-                {
-                    int origEx = Native.GetWindowLong(_hwnd, Native.GWL_EXSTYLE);
-                    addedLayered = (origEx & Native.WS_EX_LAYERED) == 0;
-                    if (addedLayered)
-                        Native.SetWindowLong(_hwnd, Native.GWL_EXSTYLE, origEx | Native.WS_EX_LAYERED);
-                    Native.SetLayeredWindowAttributes(_hwnd, 0, 0, Native.LWA_ALPHA);
-                    cloaked = true;
-                }
-
-                // Use cached invisible borders if available so we pre-set exact narrow size BEFORE un-minimizing!
                 if (_savedState.HasBorders)
                 {
                     _bL = _savedState.BorderL; _bT = _savedState.BorderT; _bR = _savedState.BorderR; _bB = _savedState.BorderB;
@@ -6430,133 +10774,153 @@ namespace AntigravitySidebar
                 int targetX = _mi.rcWork.Right - _margin - reqW + _bR;
                 int targetY = _mi.rcWork.Top + topOffset - _bT;
                 int startX = _mi.rcWork.Right - _bL + 24;
-
-                // KEY SPEEDUP: Pre-set wp.rcNormalPosition to exact narrow sidebar dimensions BEFORE ShowWindow(SW_SHOWNORMAL)!
-                // Also handles windows hidden in tray (!wasVisible) cleanly!
-                if (!wasVisible || wasIconic || wasZoomed)
-                {
-                    var wp = new Native.WINDOWPLACEMENT { length = Marshal.SizeOf(typeof(Native.WINDOWPLACEMENT)) };
-                    if (Native.GetWindowPlacement(_hwnd, ref wp))
-                    {
-                        wp.flags = 0;
-                        wp.showCmd = wasIconic ? Native.SW_SHOWMINIMIZED : Native.SW_SHOWNORMAL;
-                        wp.rcNormalPosition = new Native.RECT
-                        {
-                            Left = targetX,
-                            Top = targetY,
-                            Right = targetX + reqW,
-                            Bottom = targetY + reqH
-                        };
-                        Native.SetWindowPlacement(_hwnd, ref wp);
-                    }
-                    Native.ShowWindow(_hwnd, Native.SW_SHOWNORMAL);
-                }
-
                 IntPtr zOrder = Native.TopMost ? Native.HWND_TOPMOST : Native.HWND_TOP;
-                Native.SetRoundedCorners(_hwnd);
-                if (Native.ShowTopBar)
-                    Native.SetWindowBorderColor(_hwnd, Native.GetUnifiedBorderColor(light));
 
-                // Move immediately off-screen right and ALWAYS measure live invisible borders on this unmaximized HWND
-                // (prevents 22px post-slide top-bar width jump when frameless Electron cold-launch has 0px borders vs 11px!)
-                Native.SetWindowPos(_hwnd, zOrder, startX, targetY, reqW, reqH, Native.SWP_SHOWWINDOW | Native.SWP_NOACTIVATE);
-
-                int liveBL, liveBT, liveBR, liveBB;
-                Native.GetInvisibleBorders(_hwnd, out liveBL, out liveBT, out liveBR, out liveBB);
-                if (!_savedState.HasBorders || liveBL != _bL || liveBT != _bT || liveBR != _bR || liveBB != _bB)
-                {
-                    _bL = liveBL; _bT = liveBT; _bR = liveBR; _bB = liveBB;
-                    _savedState.HasBorders = true;
-                    _savedState.BorderL = _bL; _savedState.BorderT = _bT; _savedState.BorderR = _bR; _savedState.BorderB = _bB;
-                    reqW = desiredVisW + _bL + _bR;
-                    reqH = desiredVisH + _bT + _bB;
-                    targetX = _mi.rcWork.Right - _margin - reqW + _bR;
-                    targetY = _mi.rcWork.Top + topOffset - _bT;
-                    startX = _mi.rcWork.Right - _bL + 24;
-                    Native.SetWindowPos(_hwnd, zOrder, startX, targetY, reqW, reqH, Native.SWP_SHOWWINDOW | Native.SWP_NOACTIVATE);
-                }
-
-                Native.RECT actualFull;
-                Native.GetWindowRect(_hwnd, out actualFull);
-                int actualW = actualFull.Right - actualFull.Left;
-                int actualH = actualFull.Bottom - actualFull.Top;
-                int visibleW = actualW - _bL - _bR;
-                targetX = _mi.rcWork.Right - _margin - actualW + _bR;
+                int animMs = Native.AnimateMs;
+                int actualW = reqW;
+                int actualH = reqH;
+                int visibleW = desiredVisW;
                 int visTop = targetY + _bT;
 
-                // Pre-warm Chromium Web Accessibility Tree in background right as sidebar prepares to glide in!
-                UiaProjectSwitcher.WarmUpAccessibilityAsync(_hwnd);
-
-                // Prepare warm _bar inside the adaptive settle window (on warm re-open, _bar is ALREADY rendered -> <1ms!)
-                var settleSw = Stopwatch.StartNew();
-                EnsureBarReady(_scale, light, projChanged);
-                if (_bar != null)
+                if (isHotParkedReopen)
                 {
-                    _bar.SetPinned(false);
-                    string initTitle = Native.GetTitle(_hwnd);
-                    _lastObservedWinTitle = initTitle;
-                    ActiveRouteInfo initRoute = (_cachedRoute != null && _cachedRoute.Hwnd == _hwnd &&
-                                                 string.Equals(_cachedRoute.WindowTitle, initTitle, StringComparison.Ordinal))
-                        ? _cachedRoute
-                        : null;
-                    _bar.SyncActiveState(initRoute, initTitle, redrawIfChanged: true);
-                    _bar.ShowAt(startX + _bL, visTop, visibleW, zOrder);
-                }
+                    // ULTRA-FAST HOT-PARKED REOPEN (~0.6ms commit, <1.3ms focus-ready!):
+                    // Zero WS_EX_LAYERED teardown, Zero ShowWindow/Unminimize, Zero WM_SIZE reflow, Zero SettleMs sleep!
+                    Interlocked.Increment(ref Native.PerfTelemetry.HotParkedOpenCount);
+                    Native.SetRoundedCorners(_hwnd);
+                    if (Native.ShowTopBar)
+                        Native.SetWindowBorderColor(_hwnd, Native.GetUnifiedBorderColor(light));
 
-                // On cold launch, LaunchAndFindAntigravity ALREADY waited off-screen until PrintWindow confirmed real UI pixels!
-                int targetSettle = isColdLaunch ? 25 : (fastReopen ? 35 : Native.SettleMs);
-                int remainSettle = targetSettle - (int)settleSw.ElapsedMilliseconds;
-                if (remainSettle > 0) Thread.Sleep(remainSettle);
-
-                // Uncloak off-screen if we were cloaked (warm wake path)
-                if (cloaked)
-                {
-                    Native.SetLayeredWindowAttributes(_hwnd, 0, 255, Native.LWA_ALPHA);
-                    if (addedLayered)
+                    Native.RECT curFull;
+                    if (Native.GetWindowRect(_hwnd, out curFull))
                     {
-                        int curEx = Native.GetWindowLong(_hwnd, Native.GWL_EXSTYLE);
-                        Native.SetWindowLong(_hwnd, Native.GWL_EXSTYLE, curEx & ~Native.WS_EX_LAYERED);
+                        int curW = curFull.Right - curFull.Left;
+                        int curH = curFull.Bottom - curFull.Top;
+                        if (Math.Abs(curW - reqW) > 2 || Math.Abs(curH - reqH) > 2)
+                        {
+                            Native.SetWindowPos(_hwnd, zOrder, startX, targetY, reqW, reqH, Native.SWP_SHOWWINDOW | Native.SWP_NOACTIVATE);
+                            Native.GetWindowRect(_hwnd, out curFull);
+                        }
+                        actualW = curFull.Right - curFull.Left;
+                        actualH = curFull.Bottom - curFull.Top;
                     }
-                    cloaked = false;
+                    visibleW = actualW - _bL - _bR;
+                    targetX = _mi.rcWork.Right - _margin - actualW + _bR;
+                    visTop = targetY + _bT;
+
+                    EnsureBarReady(_scale, light, projChanged);
+                    if (_bar != null)
+                    {
+                        _bar.SetPinned(false);
+                        string initTitle = Native.GetTitle(_hwnd);
+                        _lastObservedWinTitle = initTitle;
+                        ActiveRouteInfo initRoute = (_cachedRoute != null && _cachedRoute.Hwnd == _hwnd &&
+                                                     string.Equals(_cachedRoute.WindowTitle, initTitle, StringComparison.Ordinal))
+                            ? _cachedRoute
+                            : null;
+                        _bar.SyncActiveState(initRoute, initTitle, redrawIfChanged: animMs > 0);
+                        if (animMs > 0)
+                            _bar.ShowAt(startX + _bL, visTop, visibleW, zOrder);
+                    }
+                }
+                else
+                {
+                    // Only add temporary WS_EX_LAYERED when shrinking a live on-screen desktop window (never on coldLaunch or offscreen restore!)
+                    bool needResizeCloak = !cloaked && !isColdLaunch && wasVisible && !wasIconic;
+                    if (needResizeCloak)
+                    {
+                        int origEx = Native.GetWindowLong(_hwnd, Native.GWL_EXSTYLE);
+                        addedLayered = (origEx & Native.WS_EX_LAYERED) == 0;
+                        if (addedLayered)
+                            Native.SetWindowLong(_hwnd, Native.GWL_EXSTYLE, origEx | Native.WS_EX_LAYERED);
+                        Native.SetLayeredWindowAttributes(_hwnd, 0, 0, Native.LWA_ALPHA);
+                        cloaked = true;
+                    }
+
+                    // Set rcNormalPosition directly to OFF-SCREEN startX (eliminates on-screen flash without WS_EX_LAYERED on iconic/tray restore!)
+                    if (!wasVisible || wasIconic || wasZoomed)
+                    {
+                        var wp = new Native.WINDOWPLACEMENT { length = Marshal.SizeOf(typeof(Native.WINDOWPLACEMENT)) };
+                        if (Native.GetWindowPlacement(_hwnd, ref wp))
+                        {
+                            wp.flags = 0;
+                            wp.showCmd = wasIconic ? Native.SW_SHOWMINIMIZED : Native.SW_SHOWNORMAL;
+                            wp.rcNormalPosition = new Native.RECT
+                            {
+                                Left = startX,
+                                Top = targetY,
+                                Right = startX + reqW,
+                                Bottom = targetY + reqH
+                            };
+                            Native.SetWindowPlacement(_hwnd, ref wp);
+                        }
+                        Native.ShowWindow(_hwnd, Native.SW_SHOWNORMAL);
+                    }
+
+                    Native.SetRoundedCorners(_hwnd);
+                    if (Native.ShowTopBar)
+                        Native.SetWindowBorderColor(_hwnd, Native.GetUnifiedBorderColor(light));
+
+                    Native.SetWindowPos(_hwnd, zOrder, startX, targetY, reqW, reqH, Native.SWP_SHOWWINDOW | Native.SWP_NOACTIVATE);
+
+                    int liveBL, liveBT, liveBR, liveBB;
+                    Native.GetInvisibleBorders(_hwnd, out liveBL, out liveBT, out liveBR, out liveBB);
+                    if (!_savedState.HasBorders || liveBL != _bL || liveBT != _bT || liveBR != _bR || liveBB != _bB)
+                    {
+                        _bL = liveBL; _bT = liveBT; _bR = liveBR; _bB = liveBB;
+                        _savedState.HasBorders = true;
+                        _savedState.BorderL = _bL; _savedState.BorderT = _bT; _savedState.BorderR = _bR; _savedState.BorderB = _bB;
+                        reqW = desiredVisW + _bL + _bR;
+                        reqH = desiredVisH + _bT + _bB;
+                        targetX = _mi.rcWork.Right - _margin - reqW + _bR;
+                        targetY = _mi.rcWork.Top + topOffset - _bT;
+                        startX = _mi.rcWork.Right - _bL + 24;
+                        Native.SetWindowPos(_hwnd, zOrder, startX, targetY, reqW, reqH, Native.SWP_SHOWWINDOW | Native.SWP_NOACTIVATE);
+                    }
+
+                    Native.RECT actualFull;
+                    Native.GetWindowRect(_hwnd, out actualFull);
+                    actualW = actualFull.Right - actualFull.Left;
+                    actualH = actualFull.Bottom - actualFull.Top;
+                    visibleW = actualW - _bL - _bR;
+                    targetX = _mi.rcWork.Right - _margin - actualW + _bR;
+                    visTop = targetY + _bT;
+
+                    var settleSw = Stopwatch.StartNew();
+                    EnsureBarReady(_scale, light, projChanged);
+                    if (_bar != null)
+                    {
+                        _bar.SetPinned(false);
+                        string initTitle = Native.GetTitle(_hwnd);
+                        _lastObservedWinTitle = initTitle;
+                        ActiveRouteInfo initRoute = (_cachedRoute != null && _cachedRoute.Hwnd == _hwnd &&
+                                                     string.Equals(_cachedRoute.WindowTitle, initTitle, StringComparison.Ordinal))
+                            ? _cachedRoute
+                            : null;
+                        _bar.SyncActiveState(initRoute, initTitle, redrawIfChanged: true);
+                        _bar.ShowAt(startX + _bL, visTop, visibleW, zOrder);
+                    }
+
+                    int targetSettle = isColdLaunch ? 0 : (fastReopen ? 10 : (wasZoomed ? Math.Min(Native.SettleMs, 85) : 0));
+                    int remainSettle = targetSettle - (int)settleSw.ElapsedMilliseconds;
+                    if (remainSettle > 0) Thread.Sleep(remainSettle);
+
+                    if (cloaked)
+                    {
+                        Native.SetLayeredWindowAttributes(_hwnd, 0, 255, Native.LWA_ALPHA);
+                        if (addedLayered)
+                        {
+                            int curEx = Native.GetWindowLong(_hwnd, Native.GWL_EXSTYLE);
+                            Native.SetWindowLong(_hwnd, Native.GWL_EXSTYLE, curEx & ~Native.WS_EX_LAYERED);
+                        }
+                        cloaked = false;
+                    }
                 }
 
-                // Now that _hwnd & _bar are 100% parked off-screen right (startX), lift & free the 6px bezel guard right before gliding in!
+                // Lift cold-launch curtain right before Frame 0 enters screen!
                 if (isColdLaunch && _curtain != null && !_curtain.IsDisposed)
                 {
                     _curtain.InstantHideAndFreeBuffer();
-                }
-
-                if (Native.AnimateMs > 0)
-                {
-                    int barWinY = (_bar != null) ? (visTop - _bar.NetAbovePx - _bar.PadTop) : 0;
-                    int barOffX = (_bar != null) ? (_bL - _bar.PadLeft) : 0;
-
-                    Native.timeBeginPeriod(1);
-                    try
-                    {
-                        var sw = Stopwatch.StartNew();
-                        while (true)
-                        {
-                            double t = Math.Min(1.0, sw.Elapsed.TotalMilliseconds / Native.AnimateMs);
-                            double eased = 1.0 - Math.Pow(1.0 - t, 3.0);
-                            int x = (int)Math.Round(startX + (targetX - startX) * eased);
-
-                            IntPtr hdwp = Native.BeginDeferWindowPos(_bar != null ? 2 : 1);
-                            if (hdwp != IntPtr.Zero)
-                            {
-                                hdwp = Native.DeferWindowPos(hdwp, _hwnd, IntPtr.Zero, x, targetY, 0, 0, Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
-                                if (_bar != null && hdwp != IntPtr.Zero)
-                                    hdwp = Native.DeferWindowPos(hdwp, _bar.Handle, IntPtr.Zero, x + barOffX, barWinY, 0, 0, Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
-                                if (hdwp != IntPtr.Zero) Native.EndDeferWindowPos(hdwp);
-                            }
-                            if (t >= 1.0) break;
-                            Thread.Sleep(5);
-                        }
-                    }
-                    finally
-                    {
-                        Native.timeEndPeriod(1);
-                    }
                 }
 
                 if (!Native.IsWindow(_hwnd))
@@ -6565,32 +10929,116 @@ namespace AntigravitySidebar
                     return;
                 }
 
-                Native.SetWindowPos(_hwnd, zOrder, targetX, targetY, actualW, actualH, Native.SWP_SHOWWINDOW | Native.SWP_NOACTIVATE);
-                Native.ForceFocus(_hwnd);
-
-                if (_bar != null)
+                // --- FRAME 0: Immediate First-VSync Visual Entry + Instant Keyboard/Mouse Focus (<1.3ms TTI!) ---
+                int frame0X = targetX;
+                if (animMs > 0)
                 {
-                    Native.RECT finalVis = Native.GetVisibleRect(_hwnd);
-                    int finalVisW = finalVis.Right - finalVis.Left;
-                    if (Math.Abs(finalVisW - _bar.VisualWidth) > 1)
-                        _bar.SyncToAntigravity(finalVis.Left, finalVis.Top, finalVisW, zOrder, forceRender: false);
-                    else
-                        _bar.FastMoveTo(finalVis.Left, finalVis.Top, zOrder);
+                    double f0 = Math.Min(1.0, 8.0 / animMs);
+                    double omt = 1.0 - f0;
+                    double e0 = 1.0 - (omt * omt * omt);
+                    frame0X = (int)Math.Round(startX + (targetX - startX) * e0);
                 }
+
+                int barWinY = (_bar != null) ? (visTop - _bar.NetAbovePx - _bar.PadTop) : 0;
+                int barOffX = (_bar != null) ? (_bL - _bar.PadLeft) : 0;
+
+                Native.SetWindowPos(_hwnd, zOrder, frame0X, targetY, actualW, actualH, Native.SWP_SHOWWINDOW | Native.SWP_NOACTIVATE);
+                if (isHotParkedReopen && animMs <= 0)
+                {
+                    if (_bar != null && !_bar.IsDisposed)
+                        _bar.ShowAt(targetX + _bL, visTop, visibleW, zOrder);
+                }
+                else
+                {
+                    IntPtr preShownBarHwnd = (_bar != null && !_bar.IsDisposed && _bar.IsHandleCreated) ? _bar.Handle : IntPtr.Zero;
+                    if (preShownBarHwnd != IntPtr.Zero)
+                        Native.SetWindowPos(preShownBarHwnd, zOrder, frame0X + barOffX, barWinY, 0, 0, Native.SWP_NOSIZE | Native.SWP_SHOWWINDOW | Native.SWP_NOACTIVATE);
+                }
+                IntPtr barHwnd = (_bar != null && !_bar.IsDisposed && _bar.IsHandleCreated) ? _bar.Handle : IntPtr.Zero;
+
+                Interlocked.Exchange(ref Native.PerfTelemetry.LastOpenCommitTicks, Stopwatch.GetTimestamp() - tStart);
+                Interlocked.Increment(ref Native.PerfTelemetry.OpenCount);
 
                 _dockTargetX = targetX;
                 _dockTargetY = targetY;
                 _dockActualW = actualW;
                 _dockActualH = actualH;
                 _openedViaColdLaunch = isColdLaunch;
+                _warmDesktopHwnds.Add(_hwnd);
                 _sidebarOpen = true;
                 _bypassMouseForGame = false;
                 _bypassMouseForDesktopAgy = false;
+                UpdateMouseThunkArmFlag();
+
+                bool needAsyncGlide = (animMs > 0 && frame0X != targetX);
+                _slideAnimRunning = needAsyncGlide;
+                keepTransitionsDisabledForAsyncSlide = needAsyncGlide;
+
+                // Release _isBusy and focus Antigravity ON FRAME 0 so typing, Ctrl+V, and top-bar pill clicks work at t < 1.3ms!
+                _isBusy = false;
+                Native.ForceFocus(_hwnd);
+                EnsureBarAboveAntigravity();
+                Interlocked.Exchange(ref Native.PerfTelemetry.LastOpenFocusReadyTicks, Stopwatch.GetTimestamp() - tStart);
+
                 _hasAcquiredFocusSinceOpen = IsFocusInsideSidebarFamily(Native.GetForegroundWindow());
                 _openWatch.Restart();
                 InstallHooks();
                 _watchTimer.Start();
+
+                UiaProjectSwitcher.WarmUpAccessibilityAsync(_hwnd);
                 RefreshActiveRouteAsync(_hwnd);
+                Native.SaveStateAsync(_savedState);
+
+                if (needAsyncGlide)
+                {
+                    IntPtr glideHwnd = _hwnd;
+                    int sX = startX, tX = targetX, tY = targetY, aW = actualW, aH = actualH;
+                    var glideThread = new Thread(() =>
+                    {
+                        try
+                        {
+                            var sw = Stopwatch.StartNew();
+                            while (!_disposed && Volatile.Read(ref _slideAnimGen) == myAnimGen && _sidebarOpen)
+                            {
+                                Native.DwmFlush(); // Exact 165Hz (6.03ms) hardware VSync pacing, ZERO UI-thread stall!
+                                if (_disposed || Volatile.Read(ref _slideAnimGen) != myAnimGen || !_sidebarOpen)
+                                    return;
+                                double t = Math.Min(1.0, (sw.Elapsed.TotalMilliseconds + 8.0) / animMs);
+                                double omt = 1.0 - t;
+                                double eased = 1.0 - (omt * omt * omt);
+                                int x = (int)Math.Round(sX + (tX - sX) * eased);
+                                MoveSidebarPairStep(glideHwnd, barHwnd, x, tY, barOffX, barWinY);
+                                if (t >= 1.0) break;
+                            }
+                        }
+                        catch { }
+                        finally
+                        {
+                            if (Volatile.Read(ref _slideAnimGen) == myAnimGen)
+                            {
+                                _slideAnimRunning = false;
+                                SafeBeginInvoke(() =>
+                                {
+                                    if (_disposed || Volatile.Read(ref _slideAnimGen) != myAnimGen || !_sidebarOpen || _hwnd != glideHwnd || !Native.IsWindow(glideHwnd))
+                                        return;
+                                    Native.SetWindowPos(glideHwnd, zOrder, tX, tY, aW, aH, Native.SWP_SHOWWINDOW | Native.SWP_NOACTIVATE);
+                                    Native.SetDwmTransitionsDisabled(glideHwnd, false);
+                                    if (_bar != null && !_bar.IsDisposed && _bar.Visible)
+                                    {
+                                        Native.RECT finalVis = Native.GetVisibleRect(glideHwnd);
+                                        int finalVisW = finalVis.Right - finalVis.Left;
+                                        if (Math.Abs(finalVisW - _bar.VisualWidth) > 1)
+                                            _bar.SyncToAntigravity(finalVis.Left, finalVis.Top, finalVisW, zOrder, forceRender: false);
+                                        else
+                                            _bar.FastMoveTo(finalVis.Left, finalVis.Top, zOrder);
+                                        EnsureBarAboveAntigravity();
+                                    }
+                                });
+                            }
+                        }
+                    }) { IsBackground = true, Priority = ThreadPriority.AboveNormal };
+                    glideThread.Start();
+                }
 
                 if (isColdLaunch)
                 {
@@ -6603,6 +11051,7 @@ namespace AntigravitySidebar
                             if (_sidebarOpen && !_disposed && _hwnd == coldHwnd && Native.IsWindow(coldHwnd))
                             {
                                 Native.ForceFocus(coldHwnd);
+                                EnsureBarAboveAntigravity();
                                 if (IsFocusInsideSidebarFamily(Native.GetForegroundWindow()))
                                     _hasAcquiredFocusSinceOpen = true;
                                 RefreshActiveRouteAsync(coldHwnd);
@@ -6610,9 +11059,6 @@ namespace AntigravitySidebar
                         });
                     });
                 }
-
-                // Persist state asynchronously off the critical wake-up path
-                Native.SaveState(_savedState);
             }
             finally
             {
@@ -6637,7 +11083,8 @@ namespace AntigravitySidebar
                     }
                     catch { }
                 }
-                Native.SetDwmTransitionsDisabled(_hwnd, false);
+                if (!keepTransitionsDisabledForAsyncSlide && Native.IsWindow(_hwnd))
+                    Native.SetDwmTransitionsDisabled(_hwnd, false);
                 _lastToggleWatch.Restart();
                 _isBusy = false;
             }
@@ -6646,106 +11093,142 @@ namespace AntigravitySidebar
         private void CloseSidebar(bool restorePrevFocus)
         {
             if (_isBusy) return;
+            int myAnimGen = Interlocked.Increment(ref _slideAnimGen);
+            _slideAnimRunning = false;
+            StopFocusLostVerifyTimer();
             CloseModalPopups();
-            _isBusy = true;
-            _busyWatch.Restart();
+
             _closeRequestedAfterSwitch = false;
             _sidebarOpen = false;
             _watchTimer.Stop();
             UnhookEvents();
             if (_curtain != null && !_curtain.IsDisposed) _curtain.InstantHideAndFreeBuffer();
 
-            try
+            IntPtr closingHwnd = _hwnd;
+            bool isLiveWin = Native.IsWindow(closingHwnd) && Native.IsWindowVisible(closingHwnd) && !Native.IsIconic(closingHwnd);
+
+            // FRAME-0 FOCUS HANDOFF: return focus to user's previous app IMMEDIATELY (<0.8ms) without waiting for slide-out!
+            if (restorePrevFocus && _savedState != null)
             {
-                if (Native.IsWindow(_hwnd) && Native.IsWindowVisible(_hwnd) && !Native.IsIconic(_hwnd))
-                {
-                    // Refresh monitor bounds in case display topology changed while sidebar was open
-                    IntPtr curMon = Native.MonitorFromWindow(_hwnd, Native.MONITOR_DEFAULTTONEAREST);
-                    var curMi = new Native.MONITORINFO { cbSize = Marshal.SizeOf(typeof(Native.MONITORINFO)) };
-                    if (Native.GetMonitorInfo(curMon, ref curMi)) _mi = curMi;
-
-                    Native.RECT r;
-                    Native.GetWindowRect(_hwnd, out r);
-                    int curX = r.Left;
-                    int curY = r.Top;
-
-                    int barCurX = 0, barCurY = 0;
-                    bool hasBar = (_bar != null && !_bar.IsDisposed && _bar.IsHandleCreated && _bar.Visible);
-                    if (hasBar)
-                    {
-                        Native.RECT br;
-                        Native.GetWindowRect(_bar.Handle, out br);
-                        barCurX = br.Left;
-                        barCurY = br.Top;
-                    }
-
-                    Native.SetDwmTransitionsDisabled(_hwnd, true);
-                    try
-                    {
-                        if (Native.AnimateMs > 0)
-                        {
-                            int endX = _mi.rcWork.Right + 24;
-                            int deltaX = endX - curX;
-                            int hideMs = Math.Max(65, (int)(Native.AnimateMs * 0.85));
-
-                            Native.timeBeginPeriod(1);
-                            try
-                            {
-                                var sw = Stopwatch.StartNew();
-                                while (true)
-                                {
-                                    double t = Math.Min(1.0, sw.Elapsed.TotalMilliseconds / hideMs);
-                                    double eased = t * t;
-                                    int dx = (int)Math.Round(deltaX * eased);
-                                    IntPtr hdwp = Native.BeginDeferWindowPos(hasBar ? 2 : 1);
-                                    if (hdwp != IntPtr.Zero)
-                                    {
-                                        hdwp = Native.DeferWindowPos(hdwp, _hwnd, IntPtr.Zero, curX + dx, curY, 0, 0, Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
-                                        if (hasBar && hdwp != IntPtr.Zero)
-                                            hdwp = Native.DeferWindowPos(hdwp, _bar.Handle, IntPtr.Zero, barCurX + dx, barCurY, 0, 0, Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
-                                        if (hdwp != IntPtr.Zero) Native.EndDeferWindowPos(hdwp);
-                                    }
-                                    if (t >= 1.0) break;
-                                    Thread.Sleep(5);
-                                }
-                            }
-                            finally
-                            {
-                                Native.timeEndPeriod(1);
-                            }
-                        }
-
-                        if (hasBar) _bar.Hide();
-                        Native.SetWindowBorderColor(_hwnd, null);
-                        Native.SetWindowPos(_hwnd, Native.HWND_NOTOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
-                        Native.ShowWindow(_hwnd, Native.SW_MINIMIZE);
-                        Native.RestoreSavedPlacementWhileMinimized(_hwnd, _savedState);
-                        _wasMinimizedFromSidebar = true;
-                    }
-                    finally
-                    {
-                        Native.SetDwmTransitionsDisabled(_hwnd, false);
-                    }
-
-                    if (restorePrevFocus && _savedState != null)
-                    {
-                        IntPtr prevFg = new IntPtr(_savedState.PrevFg);
-                        if (prevFg != IntPtr.Zero && Native.IsWindow(prevFg) && Native.IsWindowVisible(prevFg) && !Native.IsIconic(prevFg))
-                            Native.ForceFocus(prevFg);
-                    }
-                }
-                else
-                {
-                    if (_bar != null && !_bar.IsDisposed) _bar.Hide();
-                    if (Native.IsWindow(_hwnd)) Native.SetWindowBorderColor(_hwnd, null);
-                }
+                IntPtr prevFg = new IntPtr(_savedState.PrevFg);
+                if (prevFg != IntPtr.Zero && prevFg != closingHwnd && Native.IsWindow(prevFg) && Native.IsWindowVisible(prevFg) && !Native.IsIconic(prevFg))
+                    Native.ForceFocus(prevFg);
             }
-            finally
+            // Guarantee hot-parked window never retains foreground focus (so clicking Taskbar icon 100% fires EVENT_SYSTEM_FOREGROUND!)
+            if (isLiveWin && Native.GetForegroundWindow() == closingHwnd)
             {
+                IntPtr shellH = Native.GetShellWindow();
+                if (shellH != IntPtr.Zero)
+                    Native.ForceFocus(shellH);
+            }
+
+            if (!isLiveWin)
+            {
+                if (_bar != null && !_bar.IsDisposed) _bar.Hide();
+                if (Native.IsWindow(closingHwnd)) Native.SetWindowBorderColor(closingHwnd, null);
                 _lastToggleWatch.Restart();
-                _isBusy = false;
                 EnterStandbyOrExit();
+                return;
             }
+
+            IntPtr curMon = Native.MonitorFromWindow(closingHwnd, Native.MONITOR_DEFAULTTONEAREST);
+            var curMi = new Native.MONITORINFO { cbSize = Marshal.SizeOf(typeof(Native.MONITORINFO)) };
+            if (Native.GetMonitorInfo(curMon, ref curMi)) _mi = curMi;
+
+            Native.RECT r;
+            Native.GetWindowRect(closingHwnd, out r);
+            int curX = r.Left;
+            int curY = r.Top;
+
+            int barCurX = 0, barCurY = 0;
+            bool hasBar = (_bar != null && !_bar.IsDisposed && _bar.IsHandleCreated && _bar.Visible);
+            IntPtr barHwnd = hasBar ? _bar.Handle : IntPtr.Zero;
+            if (hasBar)
+            {
+                Native.RECT br;
+                Native.GetWindowRect(barHwnd, out br);
+                barCurX = br.Left;
+                barCurY = br.Top;
+            }
+
+            _warmDesktopHwnds.Remove(closingHwnd);
+            SetMinimizedFromSidebarHwnd(closingHwnd);
+            ScheduleHealElectronWindowState(forceResetMax: true, delay1Ms: 65, delay2Ms: 360, delay3Ms: 920);
+            Native.SetDwmTransitionsDisabled(closingHwnd, true);
+
+            if (!Native.ResidentMode)
+            {
+                if (hasBar) _bar.Hide();
+                Native.SetWindowBorderColor(closingHwnd, null);
+                Native.SetWindowPos(closingHwnd, Native.HWND_NOTOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+                Native.ShowWindow(closingHwnd, Native.SW_MINIMIZE);
+                Native.RestoreSavedPlacementWhileMinimized(closingHwnd, _savedState);
+                Native.SetDwmTransitionsDisabled(closingHwnd, false);
+                _lastToggleWatch.Restart();
+                EnterStandbyOrExit();
+                return;
+            }
+
+            if (Native.AnimateMs <= 0)
+            {
+                if (hasBar) _bar.Hide();
+                Native.SetWindowBorderColor(closingHwnd, null);
+                // HOT-PARK at (32000, 32000) without SW_MINIMIZE: keeps DirectComposition surface & narrow React layout warm at 0% GPU/CPU!
+                Native.SetWindowPos(closingHwnd, Native.HWND_NOTOPMOST, 32000, 32000, 0, 0, Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+                Native.SetDwmTransitionsDisabled(closingHwnd, false);
+                _lastToggleWatch.Restart();
+                EnterStandbyOrExit();
+                return;
+            }
+
+            int endX = _mi.rcWork.Right + 28;
+            int deltaX = endX - curX;
+            int barOffX = barCurX - curX;
+            int hideMs = Math.Max(55, (int)(Native.AnimateMs * 0.82));
+            _slideAnimRunning = true;
+            _lastToggleWatch.Restart();
+
+            var hideThread = new Thread(() =>
+            {
+                try
+                {
+                    var sw = Stopwatch.StartNew();
+                    while (!_disposed && Volatile.Read(ref _slideAnimGen) == myAnimGen && !_sidebarOpen)
+                    {
+                        Native.DwmFlush();
+                        if (_disposed || Volatile.Read(ref _slideAnimGen) != myAnimGen || _sidebarOpen)
+                            return;
+                        double t = Math.Min(1.0, (sw.Elapsed.TotalMilliseconds + 6.0) / hideMs);
+                        double eased = t * t;
+                        int x = curX + (int)Math.Round(deltaX * eased);
+                        MoveSidebarPairStep(closingHwnd, barHwnd, x, curY, barOffX, barCurY);
+                        if (t >= 1.0) break;
+                    }
+                }
+                catch { }
+                finally
+                {
+                    if (Volatile.Read(ref _slideAnimGen) == myAnimGen)
+                    {
+                        _slideAnimRunning = false;
+                        SafeBeginInvoke(() =>
+                        {
+                            if (_disposed || Volatile.Read(ref _slideAnimGen) != myAnimGen || _sidebarOpen)
+                                return;
+                            if (_bar != null && !_bar.IsDisposed) _bar.Hide();
+                            if (Native.IsWindow(closingHwnd))
+                            {
+                                Native.SetWindowBorderColor(closingHwnd, null);
+                                // HOT-PARK offscreen at (32000, 32000) without SW_MINIMIZE: next toggle opens in <1.3ms!
+                                Native.SetWindowPos(closingHwnd, Native.HWND_NOTOPMOST, 32000, 32000, 0, 0, Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+                                Native.SetDwmTransitionsDisabled(closingHwnd, false);
+                            }
+                            EnterStandbyOrExit();
+                        });
+                    }
+                }
+            }) { IsBackground = true, Priority = ThreadPriority.AboveNormal };
+            hideThread.Start();
         }
 
         private void EnterStandbyOrExit()
@@ -6758,9 +11241,10 @@ namespace AntigravitySidebar
                 return;
             }
             if (_curtain != null && !_curtain.IsDisposed) _curtain.InstantHideAndFreeBuffer();
-            GC.Collect(1, GCCollectionMode.Optimized);
-            // Trim resident working set (~1-2MB idle RAM, 0.00% CPU while sleeping on kernel WaitAny!)
-            Native.TrimIdleMemory();
+            Native.FreeProbeScratchBuffer();
+            // Do NOT call forced GC.Collect() or SetProcessWorkingSetSize(-1,-1) here:
+            // keeping hot JIT/DIB/COM pages resident avoids soft page-fault stalls & WH_MOUSE_LL GC pauses!
+            SyncPreStageArmState(scheduleBaselineCapture: true);
         }
 
         private void InstallHooks()
@@ -6790,17 +11274,24 @@ namespace AntigravitySidebar
 
             if (eventType == Native.EVENT_OBJECT_LOCATIONCHANGE)
             {
-                if (!_isBusy && hwnd == _hwnd && idObject == Native.OBJID_WINDOW && idChild == 0 &&
-                    _openedViaColdLaunch && _openWatch.ElapsedMilliseconds < 600 &&
-                    (Native.GetAsyncKeyState(0x01) & 0x8000) == 0 && !IsCursorNearSidebar())
+                if (!_isBusy && !_slideAnimRunning && !_isSwitchingProject && hwnd == _hwnd && idObject == Native.OBJID_WINDOW && idChild == 0)
                 {
                     Native.RECT vis = Native.GetVisibleRect(_hwnd);
                     if (Native.IsZoomed(_hwnd) || !IsDockedFast(vis))
                     {
-                        if (Native.IsZoomed(_hwnd))
-                            Native.ShowWindow(_hwnd, Native.SW_SHOWNORMAL);
-                        IntPtr zOrd = Native.TopMost ? Native.HWND_TOPMOST : Native.HWND_TOP;
-                        Native.SetWindowPos(_hwnd, zOrd, _dockTargetX, _dockTargetY, _dockActualW, _dockActualH, Native.SWP_SHOWWINDOW | Native.SWP_NOACTIVATE);
+                        if (_openedViaColdLaunch && _openWatch.ElapsedMilliseconds < 600 &&
+                            (Native.GetAsyncKeyState(0x01) & 0x8000) == 0 && !IsCursorNearSidebar())
+                        {
+                            if (Native.IsZoomed(_hwnd))
+                                Native.ShowWindow(_hwnd, Native.SW_SHOWNORMAL);
+                            IntPtr zOrd = Native.TopMost ? Native.HWND_TOPMOST : Native.HWND_TOP;
+                            Native.SetWindowPos(_hwnd, zOrd, _dockTargetX, _dockTargetY, _dockActualW, _dockActualH, Native.SWP_SHOWWINDOW | Native.SWP_NOACTIVATE);
+                        }
+                        else if (!Native.IsIconic(_hwnd) && Native.IsWindowVisible(_hwnd))
+                        {
+                            // User clicked [□] Maximize or dragged out of sidebar -> detach topbar in <1ms instead of waiting 80ms for OnWatchTick!
+                            LeaveSidebarWithoutSlide(restorePlacementIfMinimized: false);
+                        }
                     }
                 }
                 return;
@@ -6824,7 +11315,16 @@ namespace AntigravitySidebar
                         // Instant 0ms title feedback + async untruncated UIA route UUID sync!
                         string curTitle = Native.GetTitle(_hwnd);
                         _lastObservedWinTitle = curTitle;
-                        _bar.SyncActiveState(null, curTitle, redrawIfChanged: true);
+                        bool inPostSwitchGrace = _postSwitchGraceWatch.IsRunning && _postSwitchGraceWatch.ElapsedMilliseconds < 320;
+                        if (inPostSwitchGrace && _cachedRoute != null && _cachedRoute.Hwnd == _hwnd)
+                        {
+                            _cachedRoute.WindowTitle = curTitle;
+                            _bar.SyncActiveState(_cachedRoute, curTitle, redrawIfChanged: true);
+                        }
+                        else
+                        {
+                            _bar.SyncActiveState(null, curTitle, redrawIfChanged: true);
+                        }
                         RefreshActiveRouteAsync(_hwnd);
                     }
                 }
@@ -6839,13 +11339,13 @@ namespace AntigravitySidebar
         private void EnsureBarAboveAntigravity()
         {
             IntPtr zOrder = Native.TopMost ? Native.HWND_TOPMOST : Native.HWND_TOP;
-            if (_curtain != null && !_curtain.IsDisposed && _curtain.IsHandleCreated && _curtain.Visible)
+            if (_curtain != null && !_curtain.IsDisposed && _curtain.IsNativeVisible)
             {
                 if (Native.GetWindow(_hwnd, Native.GW_HWNDPREV) != _curtain.Handle)
                     Native.SetWindowPos(_curtain.Handle, zOrder, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
             }
             if (_bar == null || _bar.IsDisposed || !_bar.IsHandleCreated || !_bar.Visible) return;
-            IntPtr anchorBelowBar = (_curtain != null && !_curtain.IsDisposed && _curtain.IsHandleCreated && _curtain.Visible) ? _curtain.Handle : _hwnd;
+            IntPtr anchorBelowBar = (_curtain != null && !_curtain.IsDisposed && _curtain.IsNativeVisible) ? _curtain.Handle : _hwnd;
             if (Native.GetWindow(anchorBelowBar, Native.GW_HWNDPREV) != _bar.Handle)
             {
                 Native.SetWindowPos(_bar.Handle, zOrder, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
@@ -6919,9 +11419,11 @@ namespace AntigravitySidebar
         private void OnProjectClicked(ProjectEntry entry)
         {
             if (!_sidebarOpen || _isBusy || !Native.IsWindow(_hwnd) || entry == null) return;
+            long clickStartTicks = Stopwatch.GetTimestamp();
 
-            // Refresh any newly written agyhub_summaries_proto.pb UUIDs immediately (<0.5ms when unchanged)
-            bool listChanged = ReloadFilesIfChanged(force: false);
+            // O(1) ~2ns snapshot check when background FileSystemWatchers are active!
+            bool listChanged = (!_projectsWatchersComplete || _projectsDirty) && ReloadFilesIfChanged(force: false);
+            if (_projectsDirty) _projectsDirty = false;
             if (listChanged && _bar != null && !_bar.IsDisposed)
                 _bar.UpdateProjects(_projects);
             for (int i = 0; i < _projects.Count; i++)
@@ -6958,46 +11460,51 @@ namespace AntigravitySidebar
             _isSwitchingProject = true;
             _closeRequestedAfterSwitch = false;
             _hasAcquiredFocusSinceOpen = true;
-            _focusLostStreakMs = 0;
+            StopFocusLostVerifyTimer();
             Interlocked.Exchange(ref _pendingSwitchEntry, null);
 
             bool isLight = (_bar != null) ? _bar.IsLight : Native.IsWindowsLightTheme();
             IntPtr targetHwnd = _hwnd;
             ProjectEntry firstTarget = entry;
             int curtainFrozenFlag = 0;
+            int switchCurtainGen = 0;
 
-            // On-demand ULW_OPAQUE curtain: ONLY raised if Tier-1 direct React-Router SPA link navigation needs Tier-2 modal fallback!
+            // On-demand ULW_OPAQUE curtain: ONLY raised if Tier-0/Tier-1 direct React-Router SPA link navigation needs Tier-2 modal fallback!
             Action ensureCurtainFrozen = () =>
             {
                 if (Interlocked.CompareExchange(ref curtainFrozenFlag, 1, 0) != 0)
                     return;
                 if (_disposed || !_sidebarOpen || !Native.IsWindow(targetHwnd))
                     return;
-                using (var frozenGate = new ManualResetEventSlim(false))
+                var frozenGate = new ManualResetEventSlim(false);
+                int frozenGateState = 0;
+                SafeBeginInvoke(() =>
                 {
-                    SafeBeginInvoke(() =>
+                    if (Interlocked.CompareExchange(ref frozenGateState, 1, 0) != 0)
+                        return;
+                    try
                     {
-                        try
+                        if (!_disposed && _sidebarOpen && Native.IsWindow(targetHwnd))
                         {
-                            if (!_disposed && _sidebarOpen && Native.IsWindow(targetHwnd))
-                            {
-                                Native.RECT vis = Native.GetVisibleRect(targetHwnd);
-                                int overlapSub = (_bar != null) ? Math.Max(0, _bar.OverlapPx - 2) : 0;
-                                int cy = vis.Top + overlapSub;
-                                int cw = vis.Right - vis.Left;
-                                int ch = Math.Max(40, vis.Bottom - cy);
-                                if (_curtain == null || _curtain.IsDisposed) _curtain = new SwitchCurtainForm();
-                                _curtain.FreezeRegion(new Rectangle(vis.Left, cy, cw, ch));
-                                EnsureBarAboveAntigravity();
-                            }
+                            Native.RECT vis = Native.GetVisibleRect(targetHwnd);
+                            int overlapSub = (_bar != null) ? Math.Max(0, _bar.OverlapPx - 2) : 0;
+                            int cy = vis.Top + overlapSub;
+                            int cw = vis.Right - vis.Left;
+                            int ch = Math.Max(40, vis.Bottom - cy);
+                            switchCurtainGen = FreezeCurtainWithGen(new Rectangle(vis.Left, cy, cw, ch));
+                            EnsureBarAboveAntigravity();
                         }
-                        catch { }
-                        finally
-                        {
-                            frozenGate.Set();
-                        }
-                    });
-                    frozenGate.Wait(250);
+                    }
+                    catch { }
+                    finally
+                    {
+                        frozenGate.Set();
+                    }
+                });
+                if (!frozenGate.Wait(250))
+                {
+                    if (Interlocked.CompareExchange(ref frozenGateState, 2, 0) != 0)
+                        frozenGate.Wait(150);
                 }
             };
 
@@ -7007,6 +11514,7 @@ namespace AntigravitySidebar
                 try
                 {
                     ProjectEntry current = firstTarget;
+                    long curStartTicks = clickStartTicks;
                     while (current != null && !_disposed && _sidebarOpen && Native.IsWindow(targetHwnd))
                     {
                         string curOldTitle = Native.GetTitle(targetHwnd);
@@ -7023,13 +11531,15 @@ namespace AntigravitySidebar
                                 curOldTitle,
                                 isLight,
                                 _titleChangedSignal,
-                                ensureCurtainFrozen);
+                                ensureCurtainFrozen,
+                                curStartTicks);
                         }
                         finally
                         {
                             _expectingTitleChange = false;
                         }
                         current = Interlocked.Exchange(ref _pendingSwitchEntry, null);
+                        curStartTicks = Stopwatch.GetTimestamp();
                     }
                 }
                 finally
@@ -7039,10 +11549,11 @@ namespace AntigravitySidebar
                     {
                         try
                         {
-                            if (Volatile.Read(ref curtainFrozenFlag) != 0 && _curtain != null && !_curtain.IsDisposed)
-                                _curtain.InstantHide();
+                            if (Volatile.Read(ref curtainFrozenFlag) != 0)
+                                HideCurtainIfGen(switchCurtainGen, freeBuffer: false);
                             if (finalRoute != null)
                             {
+                                _postSwitchGraceWatch.Restart();
                                 _lastObservedWinTitle = finalRoute.WindowTitle ?? string.Empty;
                                 RecordAndSyncActiveRoute(finalRoute, redrawBar: true);
                             }
@@ -7050,9 +11561,9 @@ namespace AntigravitySidebar
                             {
                                 _bar.SyncActiveState(_cachedRoute, Native.GetTitle(_hwnd), redrawIfChanged: true);
                             }
-                            EnsureBarAboveAntigravity();
                             if (_sidebarOpen && Native.IsWindow(_hwnd) && (!_isPinned || IsCursorNearSidebar()))
                                 Native.ForceFocus(_hwnd);
+                            EnsureBarAboveAntigravity();
                         }
                         finally
                         {
@@ -7097,7 +11608,7 @@ namespace AntigravitySidebar
         {
             if (!_sidebarOpen || _isBusy || _isSwitchingProject || !Native.IsWindow(_hwnd)) return;
             _hasAcquiredFocusSinceOpen = true;
-            _focusLostStreakMs = 0;
+            StopFocusLostVerifyTimer();
 
             if (Native.GetForegroundWindow() != _hwnd)
             {
@@ -7129,11 +11640,13 @@ namespace AntigravitySidebar
                 _isCapturingHotkey = false;
                 SyncRegisteredHotkey();
             }
+            UpdateMouseThunkArmFlag();
         }
 
         private void OnSettingsCaptureChanged(bool capturing)
         {
             _isCapturingHotkey = capturing;
+            UpdateMouseThunkArmFlag();
             if (capturing)
                 UnregisterCurrentHotkey();
             else
@@ -7167,7 +11680,7 @@ namespace AntigravitySidebar
             };
 
             _isModalUiOpen = true;
-            _focusLostStreakMs = 0;
+            StopFocusLostVerifyTimer();
 
             _settingsForm = new SidebarSettingsForm(
                 _scale,
@@ -7181,7 +11694,7 @@ namespace AntigravitySidebar
             {
                 _settingsForm = null;
                 _isModalUiOpen = false;
-                _focusLostStreakMs = 0;
+                StopFocusLostVerifyTimer();
                 if (_sidebarOpen && !_disposed && !_isPinned && Native.IsWindow(_hwnd))
                     Native.ForceFocus(_hwnd);
             };
@@ -7264,7 +11777,7 @@ namespace AntigravitySidebar
                     if (_settingsForm == null || _settingsForm.IsDisposed)
                     {
                         _isModalUiOpen = false;
-                        _focusLostStreakMs = 0;
+                        StopFocusLostVerifyTimer();
                     }
                 };
             }
@@ -7307,7 +11820,7 @@ namespace AntigravitySidebar
             _barContextMenu.Items.Add(miOpenCfg);
 
             _isModalUiOpen = true;
-            _focusLostStreakMs = 0;
+            StopFocusLostVerifyTimer();
             _barContextMenu.Show(screenPos);
         }
 
@@ -7325,7 +11838,7 @@ namespace AntigravitySidebar
         private void OnTogglePin()
         {
             _isPinned = !_isPinned;
-            _focusLostStreakMs = 0;
+            StopFocusLostVerifyTimer();
             if (_bar != null) _bar.SetPinned(_isPinned);
         }
 
@@ -7334,49 +11847,80 @@ namespace AntigravitySidebar
             int workW = _mi.rcWork.Right - _mi.rcWork.Left;
             int winW = vis.Right - vis.Left;
             int rightGap = Math.Abs(_mi.rcWork.Right - vis.Right);
-            return (winW > 0) && (winW <= (int)(workW * 0.72)) && (rightGap <= (int)(55 * _scale));
+            int maxSidebarW = Math.Max(_dockActualW + (int)Math.Round(20 * _scale), Native.ComputeMaxSidebarOuterWidthPx(workW, _scale));
+            return (winW > 0) && (winW <= maxSidebarW) && (rightGap <= (int)(55 * _scale));
         }
 
         private void LeaveSidebarWithoutSlide(bool restorePlacementIfMinimized)
         {
+            Interlocked.Increment(ref _slideAnimGen);
+            _slideAnimRunning = false;
+            StopFocusLostVerifyTimer();
             CloseModalPopups();
             _sidebarOpen = false;
             _watchTimer.Stop();
             UnhookEvents();
+            Interlocked.Increment(ref _curtainOwnerGen);
             if (_curtain != null && !_curtain.IsDisposed) _curtain.InstantHideAndFreeBuffer();
             if (_bar != null && !_bar.IsDisposed) _bar.Hide();
 
-            if (Native.IsWindow(_hwnd))
+            bool isWin = Native.IsWindow(_hwnd);
+            bool stillVis = isWin && Native.IsWindowVisible(_hwnd);
+            if (isWin && (restorePlacementIfMinimized || !stillVis))
             {
                 Native.SetWindowBorderColor(_hwnd, null);
                 Native.SetWindowPos(_hwnd, Native.HWND_NOTOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
-                if (restorePlacementIfMinimized)
-                {
+                _warmDesktopHwnds.Remove(_hwnd);
+                if (restorePlacementIfMinimized || Native.IsIconic(_hwnd))
                     Native.RestoreSavedPlacementWhileMinimized(_hwnd, _savedState);
-                    _wasMinimizedFromSidebar = true;
+                else if (!stillVis)
+                    Native.SetDwmTransitionsDisabled(_hwnd, true);
+                SetMinimizedFromSidebarHwnd(_hwnd);
+                ScheduleHealElectronWindowState(forceResetMax: true, delay1Ms: 80, delay2Ms: 420, delay3Ms: 1050);
+            }
+            else if (stillVis)
+            {
+                SetMinimizedFromSidebarHwnd(IntPtr.Zero);
+                Native.SetWindowBorderColor(_hwnd, null);
+                Native.SetWindowPos(_hwnd, Native.HWND_NOTOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+                if (Native.IsZoomed(_hwnd))
+                {
+                    if (_savedState != null)
+                    {
+                        _savedState.HasPlacement = true;
+                        _savedState.WasMaximized = true;
+                        Native.SaveStateAsync(_savedState);
+                    }
+                    IntPtr maxHwnd = _hwnd;
+                    RescueDesktopWindowIfNeeded(maxHwnd);
+                    ThreadPool.QueueUserWorkItem(_ =>
+                    {
+                        Thread.Sleep(160);
+                        SafeBeginInvoke(() => RescueDesktopWindowIfNeeded(maxHwnd));
+                    });
+                    ScheduleHealElectronWindowState(forceResetMax: true, delay1Ms: 120, delay2Ms: 520, delay3Ms: 1150);
                 }
                 else
                 {
-                    _wasMinimizedFromSidebar = false;
-                    // If user clicked Maximize from sidebar mode, restore saved desktop NormalRect now AND 160ms later (after Electron's async maximize handler)
-                    if (Native.IsZoomed(_hwnd) && _savedState != null && _savedState.HasPlacement)
+                    if (_savedState != null)
                     {
-                        IntPtr maxHwnd = _hwnd;
-                        RescueDesktopWindowIfNeeded(maxHwnd);
-                        ThreadPool.QueueUserWorkItem(_ =>
-                        {
-                            Thread.Sleep(160);
-                            SafeBeginInvoke(() => RescueDesktopWindowIfNeeded(maxHwnd));
-                        });
+                        Native.CaptureNormalPlacementIfNotSidebar(_hwnd, _savedState);
+                        Native.SaveStateAsync(_savedState);
                     }
+                    ScheduleHealElectronWindowState(forceResetMax: false, delay1Ms: 120, delay2Ms: 520, delay3Ms: 1150);
                 }
+            }
+            else
+            {
+                SetMinimizedFromSidebarHwnd(IntPtr.Zero);
+                ScheduleHealElectronWindowState(forceResetMax: true, delay1Ms: 120, delay2Ms: 520, delay3Ms: 1150);
             }
             EnterStandbyOrExit();
         }
 
         private void OnWatchTick(object sender, EventArgs e)
         {
-            if (!_sidebarOpen || _isBusy || _isSwitchingProject || _disposed) return;
+            if (!_sidebarOpen || _isBusy || _slideAnimRunning || _isSwitchingProject || _disposed) return;
             _tickCount++;
 
             if (!Native.IsWindow(_hwnd) || !Native.IsWindowVisible(_hwnd))
@@ -7394,7 +11938,6 @@ namespace AntigravitySidebar
             Native.RECT vis = Native.GetVisibleRect(_hwnd);
             if (Native.IsZoomed(_hwnd) || !IsDockedFast(vis))
             {
-                // Shield against delayed Electron cold-startup maximize/setBounds during the first 600ms (never blocks user's own click on [□] when cursor is on sidebar!)
                 if (_openedViaColdLaunch && _openWatch.ElapsedMilliseconds < 600 &&
                     (Native.GetAsyncKeyState(0x01) & 0x8000) == 0 && !IsCursorNearSidebar())
                 {
@@ -7423,20 +11966,19 @@ namespace AntigravitySidebar
                     _bar.SyncToAntigravity(vis.Left, vis.Top, visW, zOrder, forceRender: false);
                 }
 
-                // Periodic ~1s active-pill title sync & live auto top-5 / projects.txt hot-reload
-                if (_tickCount % 12 == 0)
+                if ((!_projectsWatchersComplete || _projectsDirty) && ReloadFilesIfChanged(force: false))
                 {
-                    if (ReloadFilesIfChanged(force: false))
-                        _bar.UpdateProjects(_projects);
-                    string curWinTitle = Native.GetTitle(_hwnd);
-                    if (_cachedRoute == null || _cachedRoute.Hwnd != _hwnd ||
-                        !string.Equals(curWinTitle, _lastObservedWinTitle, StringComparison.Ordinal))
-                    {
-                        _lastObservedWinTitle = curWinTitle;
-                        RefreshActiveRouteAsync(_hwnd);
-                    }
-                    _bar.SyncActiveState(_cachedRoute, curWinTitle, redrawIfChanged: true);
+                    _projectsDirty = false;
+                    _bar.UpdateProjects(_projects);
                 }
+                string curWinTitle = Native.GetTitle(_hwnd);
+                if (_cachedRoute == null || _cachedRoute.Hwnd != _hwnd ||
+                    !string.Equals(curWinTitle, _lastObservedWinTitle, StringComparison.Ordinal))
+                {
+                    _lastObservedWinTitle = curWinTitle;
+                    RefreshActiveRouteAsync(_hwnd);
+                }
+                _bar.SyncActiveState(_cachedRoute, curWinTitle, redrawIfChanged: true);
             }
 
             if (Native.HideOnFocusLost && !_isPinned && !_isModalUiOpen && _openWatch.ElapsedMilliseconds > 300)
@@ -7445,18 +11987,8 @@ namespace AntigravitySidebar
                 if (IsFocusInsideSidebarFamily(curFg))
                 {
                     _hasAcquiredFocusSinceOpen = true;
-                    _focusLostStreakMs = 0;
                 }
-                else if (_hasAcquiredFocusSinceOpen)
-                {
-                    _focusLostStreakMs += _watchTimer.Interval;
-                    if (_focusLostStreakMs >= 160)
-                    {
-                        CloseSidebar(restorePrevFocus: false);
-                        return;
-                    }
-                }
-                else if (_openWatch.ElapsedMilliseconds > 900 && (Native.GetAsyncKeyState(0x01) & 0x8000) != 0 && !IsCursorNearSidebar())
+                else if (_hasAcquiredFocusSinceOpen || (_openWatch.ElapsedMilliseconds > 900 && (Native.GetAsyncKeyState(0x01) & 0x8000) != 0 && !IsCursorNearSidebar()))
                 {
                     CloseSidebar(restorePrevFocus: false);
                     return;
@@ -7499,11 +12031,15 @@ namespace AntigravitySidebar
 
             uint fgPid;
             Native.GetWindowThreadProcessId(fg, out fgPid);
-            if (fgPid != 0 && (fgPid == _agyPid || fgPid == (uint)Process.GetCurrentProcess().Id))
+            if (fgPid != 0 && (fgPid == _agyPid || fgPid == _selfPid))
             {
-                // Owned dialogs (#32770), main windows, OR Chromium in-app dropdown/context-menu popups (Chrome_WidgetWin_*)
+                // Another top-level unowned Antigravity main window (fg != _hwnd && GW_OWNER == 0) is a separate Desktop window -> NOT inside sidebar!
+                if (Native.IsMainAppWindowStyle(fg))
+                    return false;
+
+                // Owned dialogs (#32770) OR Chromium in-app dropdown/context-menu popups (Chrome_WidgetWin_*)
                 // are inside the sidebar as long as the popup/cursor isn't down in the bottom-right system tray!
-                if (c.Equals("#32770", StringComparison.OrdinalIgnoreCase) || Native.IsMainAppWindowStyle(fg))
+                if (c.Equals("#32770", StringComparison.OrdinalIgnoreCase))
                     return true;
 
                 if (IsCursorNearSidebar())
@@ -7529,13 +12065,57 @@ namespace AntigravitySidebar
         public void Dispose()
         {
             _disposed = true;
+            Interlocked.Increment(ref _slideAnimGen);
+            _slideAnimRunning = false;
+            IntPtr cloakedH = _activeShieldCloakedHwnd;
+            _activeShieldCloakedHwnd = IntPtr.Zero;
+            if (cloakedH != IntPtr.Zero && Native.IsWindow(cloakedH))
+                Native.SafeUncloakAndRestoreWindow(cloakedH, stripLayered: _activeShieldAddedLayered, restoreDwmTransitions: true);
+            IntPtr shieldH = _desktopShieldHwnd;
+            _desktopShieldHwnd = IntPtr.Zero;
+            if (shieldH != IntPtr.Zero && shieldH != cloakedH && Native.IsWindow(shieldH))
+            {
+                Native.SetWindowBorderColor(shieldH, null);
+                Native.SetDwmTransitionsDisabled(shieldH, false);
+            }
+            if (_hwnd != IntPtr.Zero && _hwnd != cloakedH && _hwnd != shieldH && Native.IsWindow(_hwnd))
+                Native.SetDwmTransitionsDisabled(_hwnd, false);
+
+            // Self-clean any hot-parked offscreen window into a normal minimized taskbar window if daemon is exiting!
+            if (_minimizedFromSidebarHwnd != IntPtr.Zero && Native.IsWindow(_minimizedFromSidebarHwnd))
+            {
+                Native.SetDwmTransitionsDisabled(_minimizedFromSidebarHwnd, false);
+                if (!Native.IsIconic(_minimizedFromSidebarHwnd) && Native.IsWindowParkedOffscreen(_minimizedFromSidebarHwnd))
+                {
+                    Native.SetWindowBorderColor(_minimizedFromSidebarHwnd, null);
+                    Native.SetWindowPos(_minimizedFromSidebarHwnd, Native.HWND_NOTOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
+                    Native.ShowWindow(_minimizedFromSidebarHwnd, Native.SW_MINIMIZE);
+                    Native.RestoreSavedPlacementWhileMinimized(_minimizedFromSidebarHwnd, _savedState);
+                }
+            }
+
+            IntPtr coldH = _coldCaughtHwnd;
+            _coldCaughtHwnd = IntPtr.Zero;
+            if (coldH != IntPtr.Zero && Native.IsWindow(coldH))
+                Native.SafeUncloakAndRestoreWindow(coldH, stripLayered: true, restoreDwmTransitions: true);
+            Native.FreeProbeScratchBuffer();
+            if (_savedState != null)
+                Native.SaveState(_savedState);
+            if (!_sidebarOpen && !_isBusy)
+                Native.HealElectronWindowStateFile(_savedState, forceResetIfUnmaximizedFromSidebar: _minimizedFromSidebarHwnd != IntPtr.Zero);
             if (_configWatcher != null) { try { _configWatcher.EnableRaisingEvents = false; _configWatcher.Dispose(); } catch { } _configWatcher = null; }
+            if (_projectsFileWatcher != null) { try { _projectsFileWatcher.EnableRaisingEvents = false; _projectsFileWatcher.Dispose(); } catch { } _projectsFileWatcher = null; }
+            if (_protoFileWatcher != null) { try { _protoFileWatcher.EnableRaisingEvents = false; _protoFileWatcher.Dispose(); } catch { } _protoFileWatcher = null; }
+            if (_projectsJsonDirWatcher != null) { try { _projectsJsonDirWatcher.EnableRaisingEvents = false; _projectsJsonDirWatcher.Dispose(); } catch { } _projectsJsonDirWatcher = null; }
             if (_hookColdCatch != IntPtr.Zero) { Native.UnhookWinEvent(_hookColdCatch); _hookColdCatch = IntPtr.Zero; }
             UnhookEvents();
             UnhookDesktopGuard();
             UninstallMouseHook();
+            FreeMouseNativeThunk();
             UnregisterCurrentHotkey();
             _exitEvent.Set();
+            if (_focusLostVerifyTimer != null) { _focusLostVerifyTimer.Stop(); _focusLostVerifyTimer.Dispose(); _focusLostVerifyTimer = null; }
+            if (_prePopSafetyTimer != null) { _prePopSafetyTimer.Stop(); _prePopSafetyTimer.Dispose(); _prePopSafetyTimer = null; }
             _watchTimer.Stop();
             _watchTimer.Dispose();
             if (_barContextMenu != null && !_barContextMenu.IsDisposed) _barContextMenu.Dispose();
